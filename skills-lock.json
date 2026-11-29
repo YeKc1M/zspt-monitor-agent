@@ -1,0 +1,68 @@
+{
+  "version": 2,
+  "skills": {
+    "channels-setup": {
+      "source": "CopilotKit/CopilotKit",
+      "commit": "6a58c64faad77e1910223f058212a080779b848d",
+      "sourceType": "github",
+      "skillPath": "skills/channels-setup/SKILL.md",
+      "computedHash": "096f475834f2b21974fdd477e2c3407cf5410debc881360153ec293671ea7d02"
+    },
+    "copilotkit": {
+      "source": "CopilotKit/CopilotKit",
+      "commit": "6a58c64faad77e1910223f058212a080779b848d",
+      "sourceType": "github",
+      "skillPath": "skills/copilotkit/SKILL.md",
+      "computedHash": "484d0a65f119b30fcd17fbf961dc23d55f124a120d1096a6c533f542ee4e990c"
+    },
+    "copilotkit-channels": {
+      "source": "CopilotKit/CopilotKit",
+      "commit": "6a58c64faad77e1910223f058212a080779b848d",
+      "sourceType": "github",
+      "skillPath": "skills/copilotkit-channels/SKILL.md",
+      "computedHash": "f32ad78afc95858d3997a6cb3a5a907ca3ff85877be6aff65f76233bb39fce28"
+    },
+    "copilotkit-cli": {
+      "source": "CopilotKit/CopilotKit",
+      "commit": "6a58c64faad77e1910223f058212a080779b848d",
+      "sourceType": "github",
+      "skillPath": "skills/copilotkit-cli/SKILL.md",
+      "computedHash": "5d00d008b502eb832ecc7dfe2da4891f1e5ea8b2aaeb9f8753e44dffa9b7eba0"
+    },
+    "inspector-docs": {
+      "source": "CopilotKit/CopilotKit",
+      "commit": "6a58c64faad77e1910223f058212a080779b848d",
+      "sourceType": "github",
+      "skillPath": "skills/inspector-docs/SKILL.md",
+      "computedHash": "9a371aa042f89739f265be1aa0d9dac436505b7abaab92248b032a8b5934956a"
+    },
+    "inspector-workbench": {
+      "source": "CopilotKit/CopilotKit",
+      "commit": "6a58c64faad77e1910223f058212a080779b848d",
+      "sourceType": "github",
+      "skillPath": "skills/inspector-workbench/SKILL.md",
+      "computedHash": "5507a112238141b664290171da99ba9afdc130ef2c0672a76775c8e363b997d8"
+    },
+    "intelligence-docs": {
+      "source": "CopilotKit/CopilotKit",
+      "commit": "6a58c64faad77e1910223f058212a080779b848d",
+      "sourceType": "github",
+      "skillPath": "skills/intelligence-docs/SKILL.md",
+      "computedHash": "210cb651735a113d8f8b192b86f3358d2fe1a0de297f22789edbaab4b6688f85"
+    },
+    "intelligence-vocabulary": {
+      "source": "CopilotKit/CopilotKit",
+      "commit": "6a58c64faad77e1910223f058212a080779b848d",
+      "sourceType": "github",
+      "skillPath": "skills/intelligence-vocabulary/SKILL.md",
+      "computedHash": "63a0da712bc0d9a1fa987188e6137b846c06bd5fbf0cb24825932b520e9397b7"
+    },
+    "setup-slack-channel": {
+      "source": "CopilotKit/CopilotKit",
+      "commit": "6a58c64faad77e1910223f058212a080779b848d",
+      "sourceType": "github",
+      "skillPath": "skills/setup-slack-channel/SKILL.md",
+      "computedHash": "caa044987fc31652735acf26d7206257e63469db5fefdf8ce534c2ee6e9bece1"
+    }
+  }
+}
