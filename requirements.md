@@ -1,0 +1,1 @@
+用copilotkit开发一个agent，帮助用户去查k8s及里面服务的监控，必要的话生成graph。查询参考 @mianyang-prometheus-metrics.md，aksk在 @.env.local，支持openai和aunthropic格式api，apikey存在 @.env.local

@@ -1,0 +1,35 @@
+{
+  "name": "k8s-monitor-copilotkit-demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1",
+    "build": "next build",
+    "start": "next start --hostname 127.0.0.1",
+    "typecheck": "tsc --noEmit",
+    "mock": "tsx scripts/mock-app.ts",
+    "test:mock": "tsx scripts/verify-mock.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "3.0.146",
+    "@ai-sdk/openai": "3.0.147",
+    "@copilotkit/react-core": "1.91.0",
+    "@copilotkit/runtime": "1.91.0",
+    "next": "16.5.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "recharts": "3.11.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.4",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=20.9.0"
+  }
+}
