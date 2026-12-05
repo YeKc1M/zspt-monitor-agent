@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { RangeToolResult } from "@/lib/monitoring-types";
+import type { RangeToolResult, Visualization } from "@/lib/monitoring-types";
 import { buildChartRows } from "@/lib/chart-data";
 
 const COLORS = ["#2563eb", "#059669", "#d97706", "#dc2626", "#7c3aed", "#0891b2", "#db2777", "#65a30d"];
@@ -51,10 +51,13 @@ export function RangeChart({ result }: { result: RangeToolResult }) {
     (count, series) => count + series.points.filter((point) => point.value === null).length,
     0,
   );
-  const hasFinitePoints = result.series.some((series) => series.points.some((point) => point.value !== null));
+  const validPoints = result.series.flatMap((series) => series.points).filter((point) => point.value !== null);
+  const hasFinitePoints = validPoints.length > 0;
+  const visualization: Visualization = result.visualization ?? { type: hasFinitePoints ? "line" : "empty", intent: "trend" };
+  const singlePoint = visualization.type === "number" ? validPoints[0] : undefined;
 
   return (
-    <section className="tool-card range-card" data-testid="query-range-chart" data-series-count={result.series.length} data-gap-count={gapCount}>
+    <section className="tool-card range-card" data-testid="query-range-chart" data-chart-type={visualization.type} data-series-count={result.series.length} data-gap-count={gapCount}>
       <div className="tool-card-heading">
         <div>
           <span className="eyebrow">PROMQL 趋势</span>
@@ -69,9 +72,16 @@ export function RangeChart({ result }: { result: RangeToolResult }) {
         <div><dt>步长 / 单位</dt><dd>{result.step} / {result.unit}</dd></div>
       </dl>
 
+      {visualization.statistic && <div className="statistic-block" data-testid="chart-statistic"><span>统计口径</span><p>{visualization.statistic}</p></div>}
       <div className="promql-block"><span>可核对 PromQL</span><code>{result.promql}</code></div>
+      {visualization.reason && <p className="notice warning" data-testid="chart-fallback-reason" role="status">{visualization.reason}</p>}
 
-      {!hasFinitePoints ? (
+      {singlePoint ? (
+        <div className="number-result" data-testid="range-number" data-value={singlePoint.value ?? undefined}>
+          <span>{fullTimeFormatter.format(singlePoint.timestamp * 1000)}（北京时间）</span>
+          <strong>{singlePoint.value}<small>{result.unit === "未指定" ? "" : ` ${result.unit}`}</small></strong>
+        </div>
+      ) : !hasFinitePoints ? (
         <div className="empty-state" role="status">该时间范围内没有有效数值（可能全部缺失或为非有限值），未生成折线。</div>
       ) : (
         <div className="chart-wrap" aria-label="Prometheus 多序列折线图">

@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { RuntimeConfig } from "./config";
 import { createPlatformClient, MonitoringError, type PlatformClient } from "./prometheus-client";
 import type { ClusterInfo, ToolErrorResult } from "./monitoring-types";
+import { selectInstantVisualization, selectRangeVisualization, type ChartRequest } from "./chart-selection";
 
 const clusterIdSchema = z
   .string()
@@ -23,9 +24,13 @@ const queryFields = {
     .optional()
     .describe("已从即时样本确认的其他精确标签键值，不得猜测"),
   unit: z.string().max(32).optional().describe("数值单位，例如 %、核、字节、请求/秒"),
+  chartIntent: z.enum(["auto", "trend", "comparison", "ranking", "independent_rates", "composition", "single"]).optional().describe("图形语义：趋势、比较、排名、独立错误率、可相加组成或单值；探索标签时省略"),
+  chartType: z.enum(["line", "bar", "pie", "number"]).optional().describe("用户显式要求的图形；服务端会在语义不适用时回退并说明"),
+  statistic: z.string().max(300).optional().describe("统计口径，例如过去 1 小时各服务平均请求速率；趋势瞬时值可省略"),
+  compositionComplete: z.boolean().optional().describe("仅 composition 使用：确认类别互斥、可相加、同单位且覆盖完整总体；无法确认时必须省略或 false"),
 };
 
-type QueryInput = {
+type QueryInput = ChartRequest & {
   clusterId?: string;
   promql?: string;
   metric?: string;
@@ -210,6 +215,7 @@ export function createMonitoringTools(config: RuntimeConfig) {
           unit: input.unit ?? "未指定",
           samples: result.samples,
           truncated: result.truncated,
+          visualization: selectInstantVisualization(input, result.samples, result.truncated),
           message:
             result.samples.length === 0
               ? "查询成功，但没有数据"
@@ -250,13 +256,14 @@ export function createMonitoringTools(config: RuntimeConfig) {
           throw new MonitoringError("INVALID_TIME", "单次趋势查询最长支持 7 天");
         }
         const step = adaptiveStep(start, end, input.step);
-        return await client.queryRange(
+        const result = await client.queryRange(
           selected.cluster.id,
           promql,
           { start, end, step },
           input.unit ?? "未指定",
           selected.cluster,
         );
+        return { ...result, visualization: selectRangeVisualization(input, result.series) };
       } catch (error) {
         return errorResult(error);
       }

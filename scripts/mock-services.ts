@@ -54,7 +54,60 @@ function latestUser(messages: Array<Record<string, unknown>>): { text: string; h
   return { text: "", hasToolResult: false };
 }
 
+export const REQUEST_RATE_PROMQL = "sum by (service) (rate(http_requests_total[1h]))";
+export const NAMESPACE_CPU_PROMQL = "sum by (namespace) (rate(container_cpu_usage_seconds_total[5m]))";
+export const ERROR_RATE_PROMQL = "100 * sum by (service) (rate(http_requests_total{status=~\"5..\"}[5m])) / sum by (service) (rate(http_requests_total[5m]))";
+
+function instantPlan(promql: string, chartIntent: string, unit: string, extra: Record<string, unknown> = {}): PlannedTool {
+  return {
+    name: "query_instant",
+    arguments: { clusterId: "ji-di-ji-qun", promql, chartIntent, unit, ...extra },
+  };
+}
+
 function planTool(text: string): PlannedTool {
+  if (text.includes("服务平均请求速率")) {
+    return instantPlan(REQUEST_RATE_PROMQL, "comparison", "请求/秒", { statistic: "过去 1 小时各服务平均请求速率，由 Prometheus 当前评估时间计算" });
+  }
+  if (text.includes("显式组成饼图")) {
+    return instantPlan(NAMESPACE_CPU_PROMQL, "composition", "核", { chartType: "pie", compositionComplete: true, statistic: "当前各 namespace CPU 使用核数占完整集群总核数的组成" });
+  }
+  if (text.includes("组成饼图")) {
+    return instantPlan(NAMESPACE_CPU_PROMQL, "composition", "核", { compositionComplete: true, statistic: "当前各 namespace CPU 使用核数占完整集群总核数的组成" });
+  }
+  if (text.includes("错误率饼图")) {
+    return instantPlan(ERROR_RATE_PROMQL, "independent_rates", "%", { chartType: "pie", compositionComplete: true, statistic: "过去 5 分钟各服务独立 5xx 错误率" });
+  }
+  if (text.includes("零总量组成")) {
+    return instantPlan("zero_composition", "composition", "核", { compositionComplete: true });
+  }
+  if (text.includes("负值组成")) {
+    return instantPlan("negative_composition", "composition", "核", { compositionComplete: true });
+  }
+  if (text.includes("溢出组成")) {
+    return instantPlan("overflow_composition", "composition", "核", { compositionComplete: true });
+  }
+  if (text.includes("截断组成")) {
+    return instantPlan("truncated_composition", "composition", "核", { compositionComplete: true });
+  }
+  if (text.includes("缺失组成")) {
+    return instantPlan("missing_composition", "composition", "核", { compositionComplete: true });
+  }
+  if (text.includes("单值图表")) {
+    return instantPlan("single_chart_value", "comparison", "个");
+  }
+  if (text.includes("无有效即时图")) {
+    return instantPlan("all_null_instant", "comparison", "个");
+  }
+  if (text.includes("即时折线回退")) {
+    return instantPlan(REQUEST_RATE_PROMQL, "comparison", "请求/秒", { chartType: "line", statistic: "过去 1 小时各服务平均请求速率" });
+  }
+  if (text.includes("趋势饼图回退")) {
+    return { name: "query_range", arguments: { clusterId: "ji-di-ji-qun", promql: "up", lookbackSeconds: 300, chartIntent: "trend", chartType: "pie", unit: "状态" } };
+  }
+  if (text.includes("单点趋势")) {
+    return { name: "query_range", arguments: { clusterId: "ji-di-ji-qun", promql: "single_point_metric", lookbackSeconds: 300, chartIntent: "trend", unit: "个" } };
+  }
   if (text.includes("未选集群趋势")) {
     return { name: "query_range", arguments: { promql: "up", lookbackSeconds: 300, unit: "状态" } };
   }
@@ -153,8 +206,30 @@ function writeAnthropicText(response: http.ServerResponse) {
   response.end();
 }
 
+function instantVector(query: string) {
+  const timestamp = 1700000000;
+  const rows = (label: string, values: Array<number | string>) => values.map((value, index) => ({
+    metric: { [label]: `${label}-${index + 1}` },
+    value: [timestamp, String(value)],
+  }));
+  if (query === REQUEST_RATE_PROMQL) return rows("service", [2, 4, 6]);
+  if (query === NAMESPACE_CPU_PROMQL) return rows("namespace", [1, 3, 6]);
+  if (query === ERROR_RATE_PROMQL) return rows("service", [0.5, 1.5, 3]);
+  if (query === "zero_composition") return rows("namespace", [0, 0]);
+  if (query === "negative_composition") return rows("namespace", [-1, 2, 3]);
+  if (query === "overflow_composition") return rows("namespace", [1e308, 1e308]);
+  if (query === "truncated_composition") return rows("namespace", Array.from({ length: 21 }, (_, index) => index + 1));
+  if (query === "missing_composition") return rows("namespace", [1, "NaN", 3]);
+  if (query === "single_chart_value") return [{ metric: { pod: "api-0" }, value: [timestamp, "7"] }];
+  if (query === "all_null_instant") return rows("pod", ["NaN", "NaN"]);
+  return null;
+}
+
 function matrix(query: string, start: number, end: number, step: number) {
   if (query === "empty_metric") return [];
+  if (query === "single_point_metric") {
+    return [{ metric: { pod: "api-0" }, values: [[start, "9"]] }];
+  }
   const count = Math.min(240, Math.floor((end - start) / step) + 1);
   const makeValues = (offset: number, allNull = false, gaps = false) =>
     Array.from({ length: count }, (_, index) => {
@@ -233,6 +308,8 @@ export async function startMockServices() {
       const query = url.searchParams.get("query") ?? "";
       state.instantQueries.push(query);
       if (query === "scalar(1)") return json(response, 200, { status: "success", data: { resultType: "scalar", result: [1700000000, "42"] } });
+      const vector = instantVector(query);
+      if (vector) return json(response, 200, { status: "success", data: { resultType: "vector", result: vector } });
       return json(response, 200, { status: "success", data: { resultType: "vector", result: [{ metric: { namespace: "prod", workload: "api", service: "api" }, value: [1700000000, "1"] }] } });
     }
     if (url.pathname.endsWith("/query_range")) {

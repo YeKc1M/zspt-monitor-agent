@@ -3,7 +3,8 @@
 import { useDefaultRenderTool, useRenderTool } from "@copilotkit/react-core/v2";
 import { z } from "zod";
 import { RangeChart } from "@/components/range-chart";
-import type { RangeToolResult } from "@/lib/monitoring-types";
+import { InstantChart } from "@/components/instant-chart";
+import type { InstantToolResult, RangeToolResult } from "@/lib/monitoring-types";
 
 function parseResult<T>(result: unknown): T | undefined {
   if (result == null) return undefined;
@@ -86,6 +87,46 @@ export function ToolRenderers() {
           );
         }
         return <RangeChart result={parsed} />;
+      },
+    },
+    [],
+  );
+
+  useRenderTool(
+    {
+      name: "query_instant",
+      parameters: z.object({
+        clusterId: z.string().optional(),
+        promql: z.string().optional(),
+        metric: z.string().optional(),
+        chartIntent: z.enum(["auto", "trend", "comparison", "ranking", "independent_rates", "composition", "single"]).optional(),
+        chartType: z.enum(["line", "bar", "pie", "number"]).optional(),
+      }),
+      render: ({ result, status }) => {
+        if (status !== "complete") {
+          return <div className="tool-card compact-card"><span className="loading-dot" />正在执行即时查询…</div>;
+        }
+        const parsed = parseResult<InstantToolResult | { ok: false; message: string } | {
+          ok: true;
+          status: "selection_required";
+          message: string;
+          clusters: Array<{ id: string; name: string }>;
+        }>(result);
+        if (!parsed) return <div className="tool-card compact-card error-card" role="alert">即时工具结果无法解析，未生成图表。</div>;
+        if (!parsed.ok) return <div className="tool-card compact-card error-card" role="alert">{parsed.message}</div>;
+        if (parsed.status === "selection_required") {
+          return (
+            <section className="tool-card compact-card" data-testid="cluster-selection">
+              <div className="tool-card-heading"><h2>请先选择集群</h2><span className="status-badge">等待选择</span></div>
+              <p className="notice">{parsed.message}</p>
+              <ul className="cluster-list">{parsed.clusters.map((cluster) => <li key={cluster.id}><strong>{cluster.name}</strong><code>{cluster.id}</code></li>)}</ul>
+            </section>
+          );
+        }
+        if (!parsed.visualization || parsed.visualization.exploration) {
+          return <GenericToolResult name="query_instant" result={parsed} status="complete" />;
+        }
+        return <InstantChart result={parsed} />;
       },
     },
     [],

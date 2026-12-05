@@ -40,7 +40,7 @@ export interface PlatformClient {
     range: { start: number; end: number; step: number },
     unit: string,
     cluster: ClusterInfo,
-  ): Promise<RangeToolResult>;
+  ): Promise<Omit<RangeToolResult, "visualization">>;
 }
 
 function mockPlatformEnabled(): boolean {
@@ -285,7 +285,7 @@ export function createPlatformClient(config: RuntimeConfig): PlatformClient {
           const row = asRecord(item);
           return Array.isArray(row.values) && row.values.length > MAX_POINTS_PER_SERIES;
         });
-      const result: RangeToolResult = {
+      const result: Omit<RangeToolResult, "visualization"> = {
         ok: true,
         status: "ok",
         cluster,
