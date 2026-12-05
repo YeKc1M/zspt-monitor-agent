@@ -2,10 +2,28 @@ import { spawn, type ChildProcess } from "node:child_process";
 import net from "node:net";
 import path from "node:path";
 import { once } from "node:events";
-import type { ApiProtocol } from "../lib/config";
+import type { ApiProtocol, SessionStore } from "../lib/config";
 import type { startMockServices } from "./mock-services";
 
 type Services = Awaited<ReturnType<typeof startMockServices>>;
+
+export interface MockNextOptions {
+  /** 显式指定时优先；否则继承调用进程的 SESSION_STORE，最后缺省 in_memory。 */
+  sessionStore?: SessionStore;
+}
+
+/**
+ * 决定传给 mock Next 的 SESSION_STORE：显式选项 > 调用进程环境 > in_memory。
+ * 之前这里写死 `?? "in_memory"`，会把 `SESSION_STORE=sqlite npm run mock` 覆盖回内存。
+ */
+export function resolveSessionStoreEnv(
+  options: MockNextOptions,
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  if (options.sessionStore) return options.sessionStore;
+  const inherited = env.SESSION_STORE?.trim();
+  return inherited || "in_memory";
+}
 
 export async function freePort(): Promise<number> {
   const server = net.createServer();
@@ -26,7 +44,7 @@ export async function stopProcess(child: ChildProcess): Promise<void> {
   clearTimeout(timeout);
 }
 
-export async function startMockNext(protocol: ApiProtocol, port: number, services: Services) {
+export async function startMockNext(protocol: ApiProtocol, port: number, services: Services, options: MockNextOptions = {}) {
   let output = "";
   const child = spawn(process.execPath, [
     path.join(process.cwd(), "node_modules/next/dist/bin/next"),
@@ -48,6 +66,7 @@ export async function startMockNext(protocol: ApiProtocol, port: number, service
       llm_model: "mock-model",
       ENABLE_MOCK_SERVICES: "true",
       MOCK_PLATFORM_ORIGIN: services.platformOrigin,
+      SESSION_STORE: resolveSessionStoreEnv(options, process.env),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

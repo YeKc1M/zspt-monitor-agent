@@ -1,4 +1,7 @@
 export type ApiProtocol = "openai" | "anthropic";
+export type SessionStore = "in_memory" | "sqlite";
+
+export const DEFAULT_SESSION_STORE: SessionStore = "in_memory";
 
 const REQUIRED_KEYS = [
   "access_key",
@@ -14,6 +17,7 @@ export interface ConfigStatus {
   missing: string[];
   issues: string[];
   api?: ApiProtocol;
+  sessionStore: SessionStore;
 }
 
 export interface RuntimeConfig {
@@ -29,6 +33,7 @@ export function inspectConfig(env: NodeJS.ProcessEnv = process.env): ConfigStatu
   const missing = REQUIRED_KEYS.filter((key) => !env[key]?.trim());
   const issues: string[] = [];
   const api = env.api?.trim().toLowerCase();
+  const sessionStore = parseSessionStore(env, issues);
 
   if (api && api !== "openai" && api !== "anthropic") {
     issues.push("api 只能是 openai 或 anthropic");
@@ -57,7 +62,20 @@ export function inspectConfig(env: NodeJS.ProcessEnv = process.env): ConfigStatu
     missing,
     issues,
     ...(api === "openai" || api === "anthropic" ? { api } : {}),
+    sessionStore,
   };
+}
+
+function parseSessionStore(env: NodeJS.ProcessEnv, issues: string[]): SessionStore {
+  const raw = env.SESSION_STORE?.trim().toLowerCase();
+  if (!raw) return DEFAULT_SESSION_STORE;
+  if (raw === "in_memory" || raw === "sqlite") return raw;
+  issues.push("SESSION_STORE 只能是 in_memory 或 sqlite");
+  return DEFAULT_SESSION_STORE;
+}
+
+export function getSessionStore(env: NodeJS.ProcessEnv = process.env): SessionStore {
+  return parseSessionStore(env, []);
 }
 
 export function getRuntimeConfig(): RuntimeConfig {

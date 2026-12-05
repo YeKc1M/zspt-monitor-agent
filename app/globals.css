@@ -28,7 +28,7 @@ code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
 .config-banner { border: 1px solid #f2c66d; background: #fff8e7; color: #854d0e; border-radius: 12px; padding: 14px 18px; margin-bottom: 18px; font-size: 13px; }
 .config-banner p { margin: 6px 0 0; }
 .config-banner p code { margin-right: 6px; background: #ffefc4; padding: 2px 5px; border-radius: 4px; }
-.workspace { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 20px; height: calc(100vh - 174px); min-height: 650px; }
+.workspace { display: grid; grid-template-columns: 280px 250px minmax(0, 1fr); gap: 20px; height: calc(100vh - 174px); min-height: 650px; }
 .guide-panel { background: #eaf0f7; border: 1px solid #dbe4ef; border-radius: 18px; padding: 25px 22px; overflow-y: auto; }
 .guide-panel h2 { margin: 8px 0 26px; font-size: 22px; }
 .guide-panel ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 23px; }
@@ -39,6 +39,23 @@ code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
 .example-box > span { color: #475569; font-size: 11px; font-weight: 650; }
 .example-box p { background: rgba(255,255,255,.7); border: 1px solid #dce5ef; padding: 10px 12px; border-radius: 8px; color: #475569; font-size: 12px; line-height: 1.6; }
 .privacy-note { color: #718096; font-size: 11px; line-height: 1.8; margin-top: 24px; }
+.session-sidebar { display: flex; flex-direction: column; min-width: 0; height: 100%; overflow: hidden; background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 18px 16px; }
+.session-sidebar-header { display: grid; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.session-sidebar-header > div:first-child { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.store-badge { color: #475569; background: #f1f5f9; border: 1px solid var(--line); border-radius: 999px; padding: 3px 8px; font-size: 10px; white-space: nowrap; }
+.session-sidebar-actions { display: flex; gap: 8px; }
+.session-sidebar-actions button { flex: 1; border: 1px solid var(--line); background: #fff; color: #475569; border-radius: 8px; padding: 7px 10px; font-size: 12px; cursor: pointer; }
+.session-sidebar-actions button:hover { border-color: #b6c6da; }
+.session-sidebar-actions button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.session-status { color: var(--muted-ink); font-size: 12px; line-height: 1.7; padding: 12px 4px; margin: 0; }
+.session-status.error { color: #b91c1c; }
+.session-status.chat-preparing { display: grid; place-items: center; height: 100%; }
+.session-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 6px; overflow-y: auto; }
+.session-item { display: grid; gap: 4px; width: 100%; text-align: left; border: 1px solid transparent; background: #f8fafc; border-radius: 10px; padding: 10px 12px; cursor: pointer; }
+.session-item:hover { border-color: #c9d6e5; }
+.session-item.active { background: #eff6ff; border-color: #93c5fd; }
+.session-title { color: var(--ink); font-size: 13px; line-height: 1.5; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.session-time { color: var(--muted-ink); font-size: 10px; }
 .chat-panel { min-width: 0; height: 100%; overflow: hidden; background: var(--card); border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 12px 36px rgba(30, 55, 90, .06); }
 .chat-panel > div, .chat-panel [data-copilotkit] { height: 100%; }
 .chat-panel [data-copilotkit] {
@@ -101,18 +118,28 @@ code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
 .chart-details code { color: #64748b; font-size: 10px; overflow-wrap: anywhere; }
 .chart-details strong { flex-shrink: 0; white-space: nowrap; }
 
+@media (max-width: 1100px) {
+  .workspace { grid-template-columns: 240px minmax(0, 1fr); }
+  .guide-panel { display: none; }
+}
 @media (max-width: 900px) {
   .app-shell { padding: 22px 18px; }
-  .workspace { grid-template-columns: 1fr; height: auto; min-height: 0; }
-  .guide-panel { display: none; }
-  .chat-panel { height: calc(100vh - 170px); min-height: 600px; }
+  .workspace { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); height: calc(100vh - 170px); min-height: 0; }
+  .session-sidebar { flex-direction: column; height: auto; max-height: 180px; padding: 12px 14px; }
+  .session-sidebar-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 10px; }
+  .session-sidebar-actions { flex-shrink: 0; }
+  .session-sidebar-actions button { flex: none; }
+  .session-list { display: flex; gap: 8px; margin-top: 10px; overflow-x: auto; overflow-y: hidden; padding-bottom: 4px; }
+  .session-list li { flex: 0 0 200px; }
+  .chat-panel { height: auto; min-height: 480px; }
 }
 @media (max-width: 560px) {
   .app-header { display: block; }
   .local-badge { margin-top: 14px; }
   .app-header p { font-size: 13px; }
   .app-shell { padding: 18px 10px; }
-  .chat-panel { border-radius: 12px; }
+  .workspace { height: calc(100vh - 210px); }
+  .chat-panel { border-radius: 12px; min-height: 420px; }
   .chat-panel .copilotKitMessages { padding: 12px; }
   .tool-card { padding: 12px; }
   .query-metadata div { grid-template-columns: 1fr; gap: 2px; }

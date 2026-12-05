@@ -18,6 +18,7 @@ test -f .env.local || cp .env.example .env.local
 - `llm_host`：以 `/v1` 结尾的基础 URL，不包含凭据或具体接口路径。
 - `llm_apikey`：对应 LLM 上游的密钥。
 - `llm_model`：必填，填写上游实际支持的模型 ID；项目不会猜测或提供真实默认模型。
+- `SESSION_STORE`：可选，会话存储方式，只允许 `in_memory`（缺省）或 `sqlite`，见下文「会话存储与历史会话」。
 
 OpenAI 使用兼容 Chat Completions（`createOpenAI(...).chat(model)`），Anthropic 使用 Messages（`createAnthropic(...)(model)`）。缺少或写错变量时，页面用中文列出变量名或配置问题。
 
@@ -75,7 +76,18 @@ MONITOR_DEBUG=false npm run dev
 
 趋势工具结果包含集群、PromQL、时间范围、step、单位、带标签序列和时间戳样本。图表直接读取工具结果，不从模型文字生成数据；缺失、`NaN`、无穷值显示为断点。最多返回 12 条区间序列、每条 240 点，截断时有明确提示；图表网格也最多 240 行。
 
-Prometheus 生产 origin 固定为 `https://zspt.myzsjd.com`，请求使用服务端 Basic Auth、GET、禁止跳转、超时和 2 MiB 响应上限。AK/SK 只发往该平台，LLM 密钥只发往所选 LLM 上游；不会进入浏览器 bundle、模型 Prompt 或诊断日志。会话不使用浏览器持久存储，刷新页面重新开始。
+Prometheus 生产 origin 固定为 `https://zspt.myzsjd.com`，请求使用服务端 Basic Auth、GET、禁止跳转、超时和 2 MiB 响应上限。AK/SK 只发往该平台，LLM 密钥只发往所选 LLM 上游；不会进入浏览器 bundle、模型 Prompt 或诊断日志。
+
+## 会话存储与历史会话
+
+`SESSION_STORE` 决定会话保存在哪里，缺省（或留空）为 `in_memory`：
+
+- `in_memory`：会话由 Runtime 进程保存在内存中。刷新页面后可以从左侧历史列表选择并恢复进程内会话，但重启 Next.js 进程后列表与消息全部清空。
+- `sqlite`：会话通过 `@copilotkit/sqlite-runner` 持久化到 `local/copilotkit-threads.db`（目录自动创建，已被 `.gitignore` 忽略），重启进程后历史会话仍可列出并回放消息、工具结果与图表。
+
+页面左侧的历史会话列表支持新建、切换和手动刷新（并有轻量轮询），点击历史项即可恢复该会话的完整消息与图表。会话内容由 CopilotKit Runner 保存和回放，列表摘要来自项目自有的 `GET /api/sessions` 只读接口；不使用浏览器 localStorage 充当会话数据库。
+
+两种模式都是本地单用户实现：没有多用户隔离、鉴权、重命名、归档或删除，SQLite 模式也只面向单实例，不应把数据库文件放到多进程共享环境。
 
 ## 可复现模拟验证
 
@@ -87,7 +99,7 @@ Prometheus 生产 origin 固定为 `https://zspt.myzsjd.com`，请求使用服�
 npm run test:mock
 ```
 
-脚本分别启动 OpenAI 和 Anthropic 协议的真实 Next.js Runtime HTTP/SSE 链路，每个协议验证 27 个场景及工具后的下一轮回答。除原有集群、权限、超时和断点场景外，还覆盖自动 line/bar/pie、显式饼图、图形不适用回退、零总量、负值、有限值求和溢出、截断、缺失、单值和无有效值，并断言原始样本与统计口径。另验证图表时间网格、240 行上限和 `llm_model` 必填。进程和随机端口在结束时自动清理。
+脚本分别启动 OpenAI 和 Anthropic 协议的真实 Next.js Runtime HTTP/SSE 链路，每个协议验证 27 个场景及工具后的下一轮回答。除原有集群、权限、超时和断点场景外，还覆盖自动 line/bar/pie、显式饼图、图形不适用回退、零总量、负值、有限值求和溢出、截断、缺失、单值和无有效值，并断言原始样本与统计口径。另验证图表时间网格、240 行上限和 `llm_model` 必填。会话部分覆盖 `SESSION_STORE` 缺省/显式/非法值解析、`GET /api/sessions` 的标题与倒序排序、同一 `threadId` 的 `connect` 历史回放，以及用临时 SQLite 文件关闭并重建 Runner 后的持久化（列表、消息与工具结果）。进程、随机端口和临时数据库在结束时自动清理。
 
 需要在浏览器实际检查图表时：
 

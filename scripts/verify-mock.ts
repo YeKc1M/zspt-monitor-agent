@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { inspectConfig, type ApiProtocol } from "../lib/config";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { AgentRunner } from "@copilotkit/runtime/v2";
+import { getSessionStore, inspectConfig, type ApiProtocol } from "../lib/config";
 import { buildChartRows, MAX_CHART_ROWS } from "../lib/chart-data";
 import type { RangeToolResult } from "../lib/monitoring-types";
+import { createSessionBackend, SQLITE_DB_PATH } from "../lib/session-store";
 import { CPU_PROMQL, startMockServices } from "./mock-services";
-import { freePort, startMockNext, stopProcess } from "./mock-runtime";
+import { freePort, resolveSessionStoreEnv, startMockNext, stopProcess } from "./mock-runtime";
 
 interface ChatMessage {
   id: string;
@@ -17,6 +23,17 @@ interface AguiEvent {
   content?: string;
   delta?: string;
   [key: string]: unknown;
+}
+
+function parseSseEvents(text: string): AguiEvent[] {
+  const events: AguiEvent[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    events.push(JSON.parse(data) as AguiEvent);
+  }
+  return events;
 }
 
 async function runChat(origin: string, threadId: string, messages: ChatMessage[]) {
@@ -35,14 +52,7 @@ async function runChat(origin: string, threadId: string, messages: ChatMessage[]
     signal: AbortSignal.timeout(15_000),
   });
   assert.equal(response.status, 200, "runtime run must return HTTP 200");
-  const text = await response.text();
-  const events: AguiEvent[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.startsWith("data:")) continue;
-    const data = line.slice(5).trim();
-    if (!data || data === "[DONE]") continue;
-    events.push(JSON.parse(data) as AguiEvent);
-  }
+  const events = parseSseEvents(await response.text());
   assert(!events.some((event) => event.type === "RUN_ERROR"), "agent run must not emit RUN_ERROR");
   assert(events.some((event) => event.type === "RUN_FINISHED"), "agent run must finish");
   assert(events.some((event) => event.type === "TEXT_MESSAGE_CONTENT"), "tool result must have a following model answer");
@@ -89,18 +99,194 @@ function chartChecks() {
   assert.deepEqual(missingModel.missing, ["llm_model"], "llm_model must be required");
 }
 
+function sessionStoreConfigChecks() {
+  const baseEnv: NodeJS.ProcessEnv = {
+    NODE_ENV: "test",
+    access_key: "mock-ak", secret_key: "mock-sk", api: "openai",
+    llm_host: "http://127.0.0.1/v1", llm_apikey: "mock-key", llm_model: "mock-model",
+  };
+  const defaulted = inspectConfig({ ...baseEnv });
+  assert.equal(defaulted.sessionStore, "in_memory", "SESSION_STORE 缺省必须为 in_memory");
+  assert.equal(defaulted.ready, true);
+  const blank = inspectConfig({ ...baseEnv, SESSION_STORE: "   " });
+  assert.equal(blank.sessionStore, "in_memory", "空白 SESSION_STORE 视为缺省");
+  const sqlite = inspectConfig({ ...baseEnv, SESSION_STORE: " SQLite " });
+  assert.equal(sqlite.sessionStore, "sqlite", "SESSION_STORE 应 trim 并忽略大小写");
+  assert.equal(sqlite.ready, true);
+  const upperMemory = inspectConfig({ ...baseEnv, SESSION_STORE: "IN_MEMORY" });
+  assert.equal(upperMemory.sessionStore, "in_memory");
+  const invalid = inspectConfig({ ...baseEnv, SESSION_STORE: "postgres" });
+  assert.equal(invalid.ready, false, "非法 SESSION_STORE 必须让配置不就绪");
+  assert(invalid.issues.some((issue) => issue.includes("SESSION_STORE")), "非法 SESSION_STORE 必须给出中文配置问题");
+  assert.equal(invalid.sessionStore, "in_memory", "非法值解析回退为内存");
+  assert.equal(getSessionStore({ ...baseEnv }), "in_memory");
+  assert.equal(getSessionStore({ ...baseEnv, SESSION_STORE: "sqlite" }), "sqlite");
+}
+
+function mockLauncherEnvChecks() {
+  assert.equal(resolveSessionStoreEnv({ sessionStore: "sqlite" }, {}), "sqlite", "显式 sqlite 选项必须生效");
+  assert.equal(resolveSessionStoreEnv({ sessionStore: "in_memory" }, { SESSION_STORE: "sqlite" }), "in_memory", "显式选项必须优先于外层环境");
+  assert.equal(resolveSessionStoreEnv({ sessionStore: "sqlite" }, { SESSION_STORE: "in_memory" }), "sqlite", "显式 sqlite 不得被外层环境覆盖（历史回归）");
+  assert.equal(resolveSessionStoreEnv({}, { SESSION_STORE: "sqlite" }), "sqlite", "必须继承调用进程的 SESSION_STORE（npm run mock 场景）");
+  assert.equal(resolveSessionStoreEnv({}, { SESSION_STORE: " sqlite " }), "sqlite", "继承值应 trim");
+  assert.equal(resolveSessionStoreEnv({}, {}), "in_memory", "无选项无环境时缺省 in_memory");
+  assert.equal(resolveSessionStoreEnv({}, { SESSION_STORE: "   " }), "in_memory", "空白环境变量视为缺省");
+}
+
+type RunnerAgent = Parameters<AgentRunner["run"]>[0]["agent"];
+
+function stubAgent(reply: string): RunnerAgent {
+  return {
+    async runAgent(
+      input: { threadId: string; runId: string },
+      subscriber: { onEvent: (params: { event: unknown }) => void },
+    ) {
+      const emit = (event: Record<string, unknown>) => subscriber.onEvent({ event });
+      const messageId = `msg-${input.runId}`;
+      const toolCallId = `tool-${input.runId}`;
+      emit({ type: "RUN_STARTED", threadId: input.threadId, runId: input.runId });
+      emit({ type: "TEXT_MESSAGE_START", messageId, role: "assistant" });
+      emit({ type: "TEXT_MESSAGE_CONTENT", messageId, delta: reply });
+      emit({ type: "TEXT_MESSAGE_END", messageId });
+      emit({ type: "TOOL_CALL_START", toolCallId, toolCallName: "query_range" });
+      emit({ type: "TOOL_CALL_ARGS", toolCallId, delta: "{}" });
+      emit({ type: "TOOL_CALL_END", toolCallId });
+      emit({ type: "TOOL_CALL_RESULT", messageId: `${messageId}-tool`, toolCallId, content: "{\"ok\":true}" });
+      emit({ type: "RUN_FINISHED", threadId: input.threadId, runId: input.runId });
+    },
+  } as unknown as RunnerAgent;
+}
+
+async function runStoredThread(runner: AgentRunner, agent: RunnerAgent, threadId: string, userText: string) {
+  const request = {
+    threadId,
+    agent,
+    input: {
+      threadId,
+      runId: randomUUID(),
+      state: {},
+      messages: [{ id: randomUUID(), role: "user", content: userText }],
+      tools: [],
+      context: [],
+      forwardedProps: {},
+    },
+  } as unknown as Parameters<AgentRunner["run"]>[0];
+  await new Promise<void>((resolve, reject) => {
+    try {
+      runner.run(request).subscribe({ complete: resolve, error: reject });
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
+function collectConnectEvents(runner: AgentRunner, threadId: string) {
+  return new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+    const events: Array<Record<string, unknown>> = [];
+    try {
+      runner.connect({ threadId }).subscribe({
+        next: (event) => events.push(event as unknown as Record<string, unknown>),
+        error: reject,
+        complete: () => resolve(events),
+      });
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
+async function sqlitePersistenceChecks() {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "copilotkit-sqlite-test-"));
+  // 多一级不存在的目录，验证 backend 会自动创建父目录。
+  const dbPath = path.join(dir, "nested", "threads.db");
+  const threadA = randomUUID();
+  const threadB = randomUUID();
+  const threadC = randomUUID();
+  const longTitle = `请分析 ${"超长标题".repeat(20)}`;
+  const expectedLongTitle = `${longTitle.replace(/\s+/g, " ").trim().slice(0, 40)}…`;
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  try {
+    const first = createSessionBackend({ store: "sqlite", dbPath });
+    assert.equal(first.store, "sqlite");
+    assert.equal(first.listSessions().length, 0, "新建数据库不应有会话");
+    await runStoredThread(first.runner, stubAgent("会话A回复"), threadA, "第一个会话的标题");
+    await pause(20);
+    await runStoredThread(first.runner, stubAgent("会话B回复"), threadB, longTitle);
+    await pause(20);
+    await runStoredThread(first.runner, stubAgent("会话C回复"), threadC, "");
+    first.close();
+
+    // 模拟服务重启：关闭后重建 Runner，会话摘要与消息必须仍在。
+    const reopened = createSessionBackend({ store: "sqlite", dbPath });
+    try {
+      const sessions = reopened.listSessions();
+      assert.equal(sessions.length, 3, "重启后会话必须全部保留");
+      assert.deepEqual(sessions.map((session) => session.id), [threadC, threadB, threadA], "会话应按最近活动倒序");
+      assert.equal(sessions[0].title, "新会话", "没有用户文本时必须回退默认标题");
+      assert.equal(sessions[1].title, expectedLongTitle, "超长标题必须按 40 字截断");
+      assert.equal(sessions[2].title, "第一个会话的标题");
+      for (const session of sessions) {
+        assert(!Number.isNaN(Date.parse(session.createdAt)), "createdAt 必须是有效时间");
+        assert(!Number.isNaN(Date.parse(session.updatedAt)), "updatedAt 必须是有效时间");
+      }
+
+      const events = await collectConnectEvents(reopened.runner, threadA);
+      assert(events.some((event) => event.type === "TEXT_MESSAGE_CONTENT" && event.delta === "会话A回复"), "重启后 connect 必须回放历史消息");
+      const toolResult = events.find((event) => event.type === "TOOL_CALL_RESULT");
+      assert.equal(toolResult?.content, "{\"ok\":true}", "重启后 connect 必须回放历史工具结果");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function inheritedSqliteLauncherChecks(services: Awaited<ReturnType<typeof startMockServices>>) {
+  const existedBefore = existsSync(SQLITE_DB_PATH);
+  const previous = process.env.SESSION_STORE;
+  process.env.SESSION_STORE = "sqlite";
+  let child: Awaited<ReturnType<typeof startMockNext>>["child"] | undefined;
+  try {
+    const port = await freePort();
+    // 不传 options，复现 `SESSION_STORE=sqlite npm run mock` 的真实启动路径。
+    const app = await startMockNext("openai", port, services);
+    child = app.child;
+    const response = await fetch(`${app.origin}/api/sessions`, { signal: AbortSignal.timeout(15_000) });
+    assert.equal(response.status, 200, "/api/sessions must return HTTP 200");
+    const body = await response.json() as { store: string };
+    assert.equal(body.store, "sqlite", "外层 SESSION_STORE=sqlite 必须传到 mock Next（回归：启动器曾写死 in_memory）");
+    await stopProcess(child);
+    child = undefined;
+  } finally {
+    if (child) await stopProcess(child);
+    if (previous === undefined) delete process.env.SESSION_STORE;
+    else process.env.SESSION_STORE = previous;
+    if (!existedBefore) {
+      // 只清理本次测试创建的数据库，不碰用户已有的开发数据库。
+      for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+        await rm(`${SQLITE_DB_PATH}${suffix}`, { force: true });
+      }
+    }
+  }
+}
+
 const services = await startMockServices();
 let child: Awaited<ReturnType<typeof startMockNext>>["child"] | undefined;
 
 try {
   chartChecks();
+  sessionStoreConfigChecks();
+  mockLauncherEnvChecks();
   for (const protocol of ["openai", "anthropic"] as ApiProtocol[]) {
     const port = await freePort();
-    const app = await startMockNext(protocol, port, services);
+    // 显式固定 in_memory：verify-mock 的默认断言不随外层 SESSION_STORE 变化。
+    const app = await startMockNext(protocol, port, services, { sessionStore: "in_memory" });
     child = app.child;
     const beforeRanges = services.state.ranges.length;
 
-    const cpu = await runChat(app.origin, randomUUID(), [userMessage("请查询 ji-di-ji-qun 最近 5 分钟的 CPU 使用率")]);
+    const cpuThread = randomUUID();
+    const cpu = await runChat(app.origin, cpuThread, [userMessage("请查询 ji-di-ji-qun 最近 5 分钟的 CPU 使用率")]);
     assert.equal(cpu.results[0].ok, true);
     assert.equal(cpu.results[0].promql, CPU_PROMQL);
     assert.equal(cpu.results[0].series.length, 2);
@@ -196,10 +382,59 @@ try {
 
     assert.equal(services.state.ranges.length - beforeRanges, 11);
     assert(protocol === "openai" ? services.state.openaiRequests > 0 : services.state.anthropicRequests > 0);
+
+    const sessionsResponse = await fetch(`${app.origin}/api/sessions`, { signal: AbortSignal.timeout(15_000) });
+    assert.equal(sessionsResponse.status, 200, "/api/sessions must return HTTP 200");
+    assert.equal(sessionsResponse.headers.get("cache-control"), "no-store", "/api/sessions must not be cached");
+    const sessionsPayload = await sessionsResponse.json() as {
+      store: string;
+      sessions: Array<{ id: string; title: string; createdAt: string; updatedAt: string }>;
+    };
+    assert.equal(sessionsPayload.store, "in_memory", "mock 默认必须使用内存会话存储");
+    assert(sessionsPayload.sessions.length >= 2, "运行过的会话必须出现在列表中");
+    const sortedIds = [...sessionsPayload.sessions]
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .map((session) => session.id);
+    assert.deepEqual(sessionsPayload.sessions.map((session) => session.id), sortedIds, "会话列表必须按最近活动倒序");
+    for (const session of sessionsPayload.sessions) {
+      assert(session.id && session.title, "每个会话必须有 id 和标题");
+      assert(!Number.isNaN(Date.parse(session.createdAt)), "createdAt 必须是有效时间");
+      assert(!Number.isNaN(Date.parse(session.updatedAt)), "updatedAt 必须是有效时间");
+    }
+    const cpuSession = sessionsPayload.sessions.find((session) => session.id === cpuThread);
+    assert.equal(cpuSession?.title, "请查询 ji-di-ji-qun 最近 5 分钟的 CPU 使用率", "标题必须来自首条用户消息");
+    const selectionSessions = sessionsPayload.sessions.filter((session) => session.id === selectionThread);
+    assert.equal(selectionSessions.length, 1, "同一会话多轮运行只能出现一次");
+    assert.equal(selectionSessions[0].title, "模拟：未选集群趋势");
+
+    const connectResponse = await fetch(`${app.origin}/api/copilotkit/agent/k8s-monitor/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "text/event-stream" },
+      body: JSON.stringify({
+        threadId: selectionThread,
+        runId: randomUUID(),
+        state: {},
+        messages: [],
+        tools: [],
+        context: [],
+        forwardedProps: {},
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(connectResponse.status, 200, "connect must return HTTP 200");
+    const connectEvents = parseSseEvents(await connectResponse.text());
+    assert(!connectEvents.some((event) => event.type === "RUN_ERROR"), "connect replay must not emit RUN_ERROR");
+    assert(connectEvents.some((event) => event.type === "TOOL_CALL_RESULT"), "connect must replay historic tool results");
+    assert(connectEvents.some((event) => event.type === "TEXT_MESSAGE_CONTENT"), "connect must replay historic messages");
+
     await stopProcess(child);
     child = undefined;
-    console.log(`${protocol}: 27 个端到端场景及后续模型回答通过`);
+    console.log(`${protocol}: 27 个端到端场景、会话列表与 connect 回放通过`);
   }
+  await sqlitePersistenceChecks();
+  console.log("SQLite 会话持久化：临时库创建、重启重建、倒序列表、标题截断与 connect 回放通过");
+  await inheritedSqliteLauncherChecks(services);
+  console.log("启动器回归：SESSION_STORE=sqlite 经环境继承到 mock Next，/api/sessions 返回 sqlite");
   console.log("line/bar/pie/number 选择、图形回退、溢出与全部数值边界检查通过");
 } finally {
   if (child) await stopProcess(child);

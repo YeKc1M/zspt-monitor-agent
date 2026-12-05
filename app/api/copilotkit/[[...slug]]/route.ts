@@ -1,17 +1,17 @@
 import {
   CopilotRuntime,
   createCopilotRuntimeHandler,
-  InMemoryAgentRunner,
 } from "@copilotkit/runtime/v2";
 import { createMonitorAgent } from "@/lib/agent";
 import { withRequestLogging } from "@/lib/debug-log";
+import { getSessionBackend } from "@/lib/session-store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const copilotRuntime = new CopilotRuntime({
   agents: () => ({ "k8s-monitor": createMonitorAgent() }),
-  runner: new InMemoryAgentRunner(),
+  runner: getSessionBackend().runner,
 });
 
 const handler = createCopilotRuntimeHandler({

@@ -1,10 +1,23 @@
 "use client";
 
+import { useCallback, useEffect, useState } from "react";
 import { CopilotChat, CopilotKit } from "@copilotkit/react-core/v2";
 import { ConfigBanner } from "@/components/config-banner";
+import { SessionSidebar } from "@/components/session-sidebar";
 import { ToolRenderers } from "./tool-renderers";
 
 export default function Home() {
+  // threadId 只在客户端 effect 中生成，避免 SSR hydration 随机值不一致。
+  const [threadId, setThreadId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setThreadId((current) => current ?? crypto.randomUUID());
+  }, []);
+
+  const startNewSession = useCallback(() => {
+    setThreadId(crypto.randomUUID());
+  }, []);
+
   return (
     <CopilotKit runtimeUrl="/api/copilotkit" agent="k8s-monitor">
       <ToolRenderers />
@@ -34,20 +47,33 @@ export default function Home() {
               <p>“查看基地集群最近 1 小时的 CPU 使用率趋势”</p>
               <p>“用 up 查询最近 30 分钟的即时标签和趋势”</p>
             </div>
-            <p className="privacy-note">凭据仅用于服务端对应上游。会话不写入浏览器存储，刷新页面后重新开始。</p>
+            <p className="privacy-note">凭据仅用于服务端对应上游。会话只保存在本地服务端：内存模式重启后清空，SQLite 模式重启后仍可恢复；不写入浏览器存储。</p>
           </aside>
 
-          <section className="chat-panel" aria-label="监控助手对话">
-            <CopilotChat
-              agentId="k8s-monitor"
-              labels={{
-                modalHeaderTitle: "监控查询",
-                chatInputPlaceholder: "输入集群、指标或 PromQL 查询…",
-                welcomeMessageText: "你好，我可以查询 Kubernetes 与服务监控。",
-                chatDisclaimerText: "图表只使用工具返回的真实样本；缺失值显示为断点。",
-              }}
-              messageView={{ toolCallDisplay: "separate" }}
+          {threadId && (
+            <SessionSidebar
+              currentThreadId={threadId}
+              onSelect={setThreadId}
+              onNew={startNewSession}
             />
+          )}
+
+          <section className="chat-panel" aria-label="监控助手对话">
+            {threadId ? (
+              <CopilotChat
+                agentId="k8s-monitor"
+                threadId={threadId}
+                labels={{
+                  modalHeaderTitle: "监控查询",
+                  chatInputPlaceholder: "输入集群、指标或 PromQL 查询…",
+                  welcomeMessageText: "你好，我可以查询 Kubernetes 与服务监控。",
+                  chatDisclaimerText: "图表只使用工具返回的真实样本；缺失值显示为断点。",
+                }}
+                messageView={{ toolCallDisplay: "separate" }}
+              />
+            ) : (
+              <p className="session-status chat-preparing">正在准备会话…</p>
+            )}
           </section>
         </div>
       </main>
