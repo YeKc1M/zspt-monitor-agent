@@ -2,6 +2,7 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
 import { BuiltInAgent } from "@copilotkit/runtime/v2";
 import { getRuntimeConfig } from "./config";
+import { debugLog } from "./debug-log";
 import { createMonitoringTools } from "./monitoring-tools";
 
 const SYSTEM_PROMPT = `你是 Kubernetes 与服务监控助手，始终使用简体中文回答。只能使用工具返回的真实监控数据，不得编造指标、标签、集群或数值。
@@ -42,6 +43,8 @@ export function createMonitorAgent() {
           apiKey: config.llmApiKey,
           baseURL: config.llmHost,
         })(config.llmModel);
+
+  debugLog("agent.create", { api: config.api, model: config.llmModel, maxSteps: 8 });
 
   return new BuiltInAgent({
     model,

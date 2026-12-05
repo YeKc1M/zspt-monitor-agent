@@ -1,4 +1,5 @@
 import type { RuntimeConfig } from "./config";
+import { debugError, debugLog } from "./debug-log";
 import type {
   ClusterInfo,
   RangeSeries,
@@ -148,10 +149,17 @@ export function createPlatformClient(config: RuntimeConfig): PlatformClient {
   const authorization = `Basic ${Buffer.from(`${config.accessKey}:${config.secretKey}`).toString("base64")}`;
 
   async function request<T>({ path, query, timeoutMs = 10_000 }: RequestOptions): Promise<T> {
+    const startedAt = performance.now();
     const url = new URL(path, platformOrigin());
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined) url.searchParams.set(key, String(value));
     }
+    debugLog("upstream.request", {
+      origin: url.origin,
+      path: url.pathname,
+      query: Object.fromEntries(url.searchParams),
+      timeoutMs,
+    });
 
     let response: Response;
     try {
@@ -163,6 +171,10 @@ export function createPlatformClient(config: RuntimeConfig): PlatformClient {
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
+      debugError("upstream.network_error", error, {
+        path: url.pathname,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
       if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
         throw new MonitoringError("TIMEOUT", "上游请求超时，请缩小时间范围或稍后重试");
       }
@@ -170,6 +182,11 @@ export function createPlatformClient(config: RuntimeConfig): PlatformClient {
     }
 
     if (!response.ok) {
+      debugLog("upstream.http_error", {
+        path: url.pathname,
+        status: response.status,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
       if (response.status === 401 || response.status === 403) {
         throw new MonitoringError("PERMISSION", "平台拒绝访问，请检查 AK/SK 权限和集群授权");
       }
@@ -186,8 +203,19 @@ export function createPlatformClient(config: RuntimeConfig): PlatformClient {
     }
 
     try {
-      return (await readJson(response)) as T;
+      const payload = (await readJson(response)) as T;
+      debugLog("upstream.response", {
+        path: url.pathname,
+        status: response.status,
+        contentLength: Number(response.headers.get("content-length") ?? 0),
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      return payload;
     } catch (error) {
+      debugError("upstream.response_error", error, {
+        path: url.pathname,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
       if (error instanceof MonitoringError) throw error;
       if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
         throw new MonitoringError("TIMEOUT", "读取上游响应超时，请缩小时间范围或稍后重试");

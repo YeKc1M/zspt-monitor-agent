@@ -1,6 +1,7 @@
 import { defineTool } from "@copilotkit/runtime/v2";
 import { z } from "zod";
 import type { RuntimeConfig } from "./config";
+import { debugError, debugLog } from "./debug-log";
 import { createPlatformClient, MonitoringError, type PlatformClient } from "./prometheus-client";
 import type { ClusterInfo, ToolErrorResult } from "./monitoring-types";
 import { selectInstantVisualization, selectRangeVisualization, type ChartRequest } from "./chart-selection";
@@ -40,6 +41,52 @@ type QueryInput = ChartRequest & {
   labels?: Record<string, string>;
   unit?: string;
 };
+
+function summarizeToolResult(result: unknown): Record<string, unknown> {
+  if (!result || typeof result !== "object") return {};
+  const value = result as Record<string, unknown>;
+  const series = Array.isArray(value.series) ? value.series : undefined;
+  return {
+    ok: value.ok,
+    status: value.status,
+    ...(typeof value.code === "string" ? { code: value.code } : {}),
+    ...(Array.isArray(value.clusters) ? { clusterCount: value.clusters.length } : {}),
+    ...(Array.isArray(value.metrics) ? { returnedMetrics: value.metrics.length, matchedCount: value.matchedCount } : {}),
+    ...(Array.isArray(value.samples) ? { sampleCount: value.samples.length } : {}),
+    ...(series ? {
+      seriesCount: series.length,
+      pointCount: series.reduce((total, item) => {
+        const points = item && typeof item === "object" ? (item as Record<string, unknown>).points : undefined;
+        return total + (Array.isArray(points) ? points.length : 0);
+      }, 0),
+    } : {}),
+    ...(typeof value.truncated === "boolean" ? { truncated: value.truncated } : {}),
+  };
+}
+
+async function executeLoggedTool<T>(
+  name: string,
+  input: object,
+  execute: () => Promise<T>,
+): Promise<T | ToolErrorResult> {
+  const startedAt = performance.now();
+  debugLog("tool.start", { tool: name, input });
+  try {
+    const result = await execute();
+    debugLog("tool.success", {
+      tool: name,
+      durationMs: Math.round(performance.now() - startedAt),
+      ...summarizeToolResult(result),
+    });
+    return result;
+  } catch (error) {
+    debugError("tool.error", error, {
+      tool: name,
+      durationMs: Math.round(performance.now() - startedAt),
+    });
+    return errorResult(error);
+  }
+}
 
 function errorResult(error: unknown): ToolErrorResult {
   if (error instanceof MonitoringError) {
@@ -149,19 +196,15 @@ export function createMonitoringTools(config: RuntimeConfig) {
     name: "list_clusters",
     description: "列出当前服务端凭据可访问的 Kubernetes 集群，返回可用于后续查询的 ID",
     parameters: z.object({}),
-    execute: async () => {
-      try {
-        const clusters = await client.listClusters();
-        return {
-          ok: true,
-          status: "ok",
-          clusters,
-          message: clusters.length === 0 ? "当前账号没有可访问的集群" : undefined,
-        };
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    execute: async (input) => executeLoggedTool("list_clusters", input, async () => {
+      const clusters = await client.listClusters();
+      return {
+        ok: true,
+        status: "ok",
+        clusters,
+        message: clusters.length === 0 ? "当前账号没有可访问的集群" : undefined,
+      };
+    }),
   });
 
   const findMetrics = defineTool({
@@ -171,26 +214,22 @@ export function createMonitoringTools(config: RuntimeConfig) {
       clusterId: clusterIdSchema,
       search: z.string().max(100).optional().describe("指标名中包含的关键词，例如 cpu、memory、http"),
     }),
-    execute: async ({ clusterId, search }) => {
-      try {
-        const selected = await resolveCluster(client, clusterId);
-        if (!selected.ready) return selected.result;
-        const allNames = await client.listMetricNames(selected.cluster.id);
-        const keyword = search?.toLowerCase();
-        const matched = keyword ? allNames.filter((name) => name.toLowerCase().includes(keyword)) : allNames;
-        return {
-          ok: true,
-          status: "ok",
-          cluster: selected.cluster,
-          metrics: matched.slice(0, 100),
-          matchedCount: matched.length,
-          truncated: matched.length > 100,
-          message: matched.length === 0 ? "没有找到匹配的指标，请更换关键词" : undefined,
-        };
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    execute: async ({ clusterId, search }) => executeLoggedTool("find_metrics", { clusterId, search }, async () => {
+      const selected = await resolveCluster(client, clusterId);
+      if (!selected.ready) return selected.result;
+      const allNames = await client.listMetricNames(selected.cluster.id);
+      const keyword = search?.toLowerCase();
+      const matched = keyword ? allNames.filter((name) => name.toLowerCase().includes(keyword)) : allNames;
+      return {
+        ok: true,
+        status: "ok",
+        cluster: selected.cluster,
+        metrics: matched.slice(0, 100),
+        matchedCount: matched.length,
+        truncated: matched.length > 100,
+        message: matched.length === 0 ? "没有找到匹配的指标，请更换关键词" : undefined,
+      };
+    }),
   });
 
   const queryInstant = defineTool({
@@ -200,33 +239,29 @@ export function createMonitoringTools(config: RuntimeConfig) {
       ...queryFields,
       time: z.string().max(100).optional().describe("可选 Unix 秒或 ISO 8601 时间，默认上游当前时间"),
     }),
-    execute: async (input: QueryInput & { time?: string }) => {
-      try {
-        const selected = await resolveCluster(client, input.clusterId);
-        if (!selected.ready) return selected.result;
-        const promql = buildPromql(input);
-        if (input.time) parseTime(input.time, 0);
-        const result = await client.queryInstant(selected.cluster.id, promql, input.time);
-        return {
-          ok: true,
-          status: "ok",
-          cluster: selected.cluster,
-          promql,
-          unit: input.unit ?? "未指定",
-          samples: result.samples,
-          truncated: result.truncated,
-          visualization: selectInstantVisualization(input, result.samples, result.truncated),
-          message:
-            result.samples.length === 0
-              ? "查询成功，但没有数据"
-              : result.truncated
-                ? "结果已截断，请增加标签过滤"
-                : undefined,
-        };
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    execute: async (input: QueryInput & { time?: string }) => executeLoggedTool("query_instant", input, async () => {
+      const selected = await resolveCluster(client, input.clusterId);
+      if (!selected.ready) return selected.result;
+      const promql = buildPromql(input);
+      if (input.time) parseTime(input.time, 0);
+      const result = await client.queryInstant(selected.cluster.id, promql, input.time);
+      return {
+        ok: true,
+        status: "ok",
+        cluster: selected.cluster,
+        promql,
+        unit: input.unit ?? "未指定",
+        samples: result.samples,
+        truncated: result.truncated,
+        visualization: selectInstantVisualization(input, result.samples, result.truncated),
+        message:
+          result.samples.length === 0
+            ? "查询成功，但没有数据"
+            : result.truncated
+              ? "结果已截断，请增加标签过滤"
+              : undefined,
+      };
+    }),
   });
 
   const queryRange = defineTool({
@@ -239,8 +274,8 @@ export function createMonitoringTools(config: RuntimeConfig) {
       lookbackSeconds: z.number().int().min(1).max(604800).optional().describe("最近多少秒，例如最近 5 分钟传 300；由服务端 now 计算，与 start 互斥"),
       step: z.number().optional().describe("可选步长秒数；省略时按区间自适应"),
     }),
-    execute: async (input: QueryInput & { start?: string; end?: string; lookbackSeconds?: number; step?: number }) => {
-      try {
+    execute: async (input: QueryInput & { start?: string; end?: string; lookbackSeconds?: number; step?: number }) =>
+      executeLoggedTool("query_range", input, async () => {
         const selected = await resolveCluster(client, input.clusterId);
         if (!selected.ready) return selected.result;
         const promql = buildPromql(input);
@@ -264,10 +299,7 @@ export function createMonitoringTools(config: RuntimeConfig) {
           selected.cluster,
         );
         return { ...result, visualization: selectRangeVisualization(input, result.series) };
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+      }),
   });
 
   return [listClusters, findMetrics, queryInstant, queryRange];

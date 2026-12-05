@@ -41,6 +41,17 @@ npm start
 
 `dev` 和 `start` 默认只绑定 `127.0.0.1`。这是本地单用户实现，没有公网认证、限流或多用户隔离，不应直接暴露到公网。
 
+## 本地 debug 日志
+
+开发环境默认输出 `[monitor]` 日志，同一次 Runtime 请求使用相同的短请求 ID，可串联查看 HTTP 请求、Agent 创建、工具调用和 Prometheus 上游请求。日志包含工具参数、结果数量、HTTP 状态、错误堆栈和耗时，不输出 AK/SK、LLM Key、请求正文或完整上游响应。
+
+```bash
+# 关闭本地日志
+MONITOR_DEBUG=false npm run dev
+```
+
+生产环境默认关闭；确需临时排查时可显式设置 `MONITOR_DEBUG=true`。
+
 ## 查询行为
 
 - `list_clusters`：读取当前 AK/SK 可访问集群；多个集群且未选择时先让用户选择，单个直接沿用，追问保留当前会话的已确认集群。

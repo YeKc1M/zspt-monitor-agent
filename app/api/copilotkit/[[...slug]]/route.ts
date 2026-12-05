@@ -4,6 +4,7 @@ import {
   InMemoryAgentRunner,
 } from "@copilotkit/runtime/v2";
 import { createMonitorAgent } from "@/lib/agent";
+import { withRequestLogging } from "@/lib/debug-log";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,8 +19,10 @@ const handler = createCopilotRuntimeHandler({
   basePath: "/api/copilotkit",
 });
 
-export const GET = handler;
-export const POST = handler;
-export const PATCH = handler;
-export const DELETE = handler;
-export const OPTIONS = handler;
+const loggedHandler = (request: Request) => withRequestLogging(request, () => handler(request));
+
+export const GET = loggedHandler;
+export const POST = loggedHandler;
+export const PATCH = loggedHandler;
+export const DELETE = loggedHandler;
+export const OPTIONS = loggedHandler;
