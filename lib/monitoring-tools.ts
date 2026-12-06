@@ -151,7 +151,7 @@ function buildPromql(input: QueryInput): string {
   return selector ? `${metric}{${selector}}` : metric;
 }
 
-async function resolveCluster(
+export async function resolveCluster(
   client: PlatformClient,
   clusterId?: string,
 ): Promise<
@@ -194,10 +194,23 @@ export function createMonitoringTools(config: RuntimeConfig) {
 
   const listClusters = defineTool({
     name: "list_clusters",
-    description: "列出当前服务端凭据可访问的 Kubernetes 集群，返回可用于后续查询的 ID",
-    parameters: z.object({}),
+    description: "列出当前服务端凭据可访问的 Kubernetes 集群，返回可用于后续查询的 ID；需要用户选择集群时传 requestSelection=true",
+    parameters: z.object({
+      requestSelection: z
+        .boolean()
+        .optional()
+        .describe("查询未指定集群且有多个可访问集群、需要用户选择时传 true，返回 selection_required 供前端展示选择卡片；默认 false 仅被动列出集群"),
+    }),
     execute: async (input) => executeLoggedTool("list_clusters", input, async () => {
       const clusters = await client.listClusters();
+      if (input.requestSelection === true && clusters.length > 1) {
+        return {
+          ok: true,
+          status: "selection_required",
+          message: "有多个可访问集群，请先选择一个集群 ID",
+          clusters,
+        };
+      }
       return {
         ok: true,
         status: "ok",

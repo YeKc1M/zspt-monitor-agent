@@ -54,9 +54,44 @@ function latestUser(messages: Array<Record<string, unknown>>): { text: string; h
   return { text: "", hasToolResult: false };
 }
 
+function userHistory(messages: Array<Record<string, unknown>>): string[] {
+  const texts: string[] = [];
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    const content = message.content;
+    if (Array.isArray(content) && content.some((part) => part?.type === "tool_result")) continue;
+    const text = textContent(content);
+    if (text) texts.push(text);
+  }
+  return texts;
+}
+
 export const REQUEST_RATE_PROMQL = "sum by (service) (rate(http_requests_total[1h]))";
 export const NAMESPACE_CPU_PROMQL = "sum by (namespace) (rate(container_cpu_usage_seconds_total[5m]))";
 export const ERROR_RATE_PROMQL = "100 * sum by (service) (rate(http_requests_total{status=~\"5..\"}[5m])) / sum by (service) (rate(http_requests_total[5m]))";
+
+export const MOCK_CLUSTERS = [
+  { id: "ji-di-ji-qun", name: "基地集群" },
+  { id: "dian-xin-ji-qun", name: "四川电信集群" },
+];
+
+const CLUSTER_IDS_BY_NAME: Record<string, string> = Object.fromEntries(
+  MOCK_CLUSTERS.map((cluster) => [cluster.name, cluster.id]),
+);
+
+/**
+ * 用户通过卡片点击（“选择集群 ID：<id>”）或手输名称确认集群后，
+ * 恢复本轮之前最近一次待选查询的原始意图与时间范围。
+ */
+function resumeSelectionPlan(clusterId: string, history: string[]): PlannedTool {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const text = history[index];
+    if (text.includes("未选集群趋势") || text.includes("请求选择集群")) {
+      return { name: "query_range", arguments: { clusterId, promql: "up", lookbackSeconds: 300, unit: "状态" } };
+    }
+  }
+  return { name: "list_clusters", arguments: {} };
+}
 
 function instantPlan(promql: string, chartIntent: string, unit: string, extra: Record<string, unknown> = {}): PlannedTool {
   return {
@@ -65,7 +100,20 @@ function instantPlan(promql: string, chartIntent: string, unit: string, extra: R
   };
 }
 
-function planTool(text: string): PlannedTool {
+function planTool(text: string, history: string[]): PlannedTool {
+  const clickMatch = text.match(/^选择集群 ID：(\S+)$/);
+  if (clickMatch) return resumeSelectionPlan(clickMatch[1], history);
+  const namedCluster = CLUSTER_IDS_BY_NAME[text.trim()];
+  if (namedCluster) return resumeSelectionPlan(namedCluster, history);
+  if (MOCK_CLUSTERS.some((cluster) => cluster.id === text.trim())) {
+    return resumeSelectionPlan(text.trim(), history);
+  }
+  if (text.includes("请求选择集群")) {
+    return { name: "list_clusters", arguments: { requestSelection: true } };
+  }
+  if (text.includes("列出集群")) {
+    return { name: "list_clusters", arguments: {} };
+  }
   if (text.includes("服务平均请求速率")) {
     return instantPlan(REQUEST_RATE_PROMQL, "comparison", "请求/秒", { statistic: "过去 1 小时各服务平均请求速率，由 Prometheus 当前评估时间计算" });
   }
@@ -278,7 +326,7 @@ export async function startMockServices() {
         if (isOpenAI) writeOpenAIText(response);
         else writeAnthropicText(response);
       } else {
-        const tool = planTool(user.text);
+        const tool = planTool(user.text, userHistory(input.messages));
         if (isOpenAI) writeOpenAITool(response, tool, id);
         else writeAnthropicTool(response, tool, id);
       }
@@ -293,10 +341,9 @@ export async function startMockServices() {
     state.platformRequests += 1;
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     if (url.pathname === "/api/cloud/clusters") {
-      return json(response, 200, { items: [
-        { id: "ji-di-ji-qun", name: "基地集群" },
-        { id: "dian-xin-ji-qun", name: "四川电信集群" },
-      ] });
+      // MOCK_SINGLE_CLUSTER=true 时只暴露一个集群，用于验证单集群自动沿用路径。
+      const items = process.env.MOCK_SINGLE_CLUSTER === "true" ? MOCK_CLUSTERS.slice(0, 1) : MOCK_CLUSTERS;
+      return json(response, 200, { items });
     }
     if (url.pathname.endsWith("/label/__name__/values")) {
       state.metricRequests += 1;

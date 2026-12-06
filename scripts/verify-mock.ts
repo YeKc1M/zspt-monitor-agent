@@ -8,6 +8,8 @@ import type { AgentRunner } from "@copilotkit/runtime/v2";
 import { getSessionStore, inspectConfig, type ApiProtocol } from "../lib/config";
 import { buildChartRows, MAX_CHART_ROWS } from "../lib/chart-data";
 import type { RangeToolResult } from "../lib/monitoring-types";
+import { resolveCluster } from "../lib/monitoring-tools";
+import type { PlatformClient } from "../lib/prometheus-client";
 import { createSessionBackend, SQLITE_DB_PATH } from "../lib/session-store";
 import { CPU_PROMQL, startMockServices } from "./mock-services";
 import { freePort, resolveSessionStoreEnv, startMockNext, stopProcess } from "./mock-runtime";
@@ -97,6 +99,25 @@ function chartChecks() {
     access_key: "mock-ak", secret_key: "mock-sk", api: "openai", llm_host: "http://127.0.0.1/v1", llm_apikey: "mock-key",
   });
   assert.deepEqual(missingModel.missing, ["llm_model"], "llm_model must be required");
+}
+
+async function clusterResolutionChecks() {
+  const singleClient = { listClusters: async () => [{ id: "only-cluster", name: "唯一集群" }] } as PlatformClient;
+  const single = await resolveCluster(singleClient, undefined);
+  assert(single.ready && single.cluster.id === "only-cluster", "只有一个可访问集群且未指定目标时必须自动沿用");
+
+  const multiClient = {
+    listClusters: async () => [
+      { id: "ji-di-ji-qun", name: "基地集群" },
+      { id: "dian-xin-ji-qun", name: "四川电信集群" },
+    ],
+  } as PlatformClient;
+  const pending = await resolveCluster(multiClient, undefined);
+  assert(!pending.ready && pending.result.status === "selection_required", "多集群未指定时必须返回 selection_required");
+  assert.equal(pending.result.clusters.length, 2);
+  const picked = await resolveCluster(multiClient, "dian-xin-ji-qun");
+  assert(picked.ready && picked.cluster.id === "dian-xin-ji-qun", "可访问列表中的 ID 必须直接确认");
+  await assert.rejects(() => resolveCluster(multiClient, "not-accessible"), /不在当前账号的可访问列表/, "服务端必须保留可访问 ID 校验");
 }
 
 function sessionStoreConfigChecks() {
@@ -276,6 +297,7 @@ let child: Awaited<ReturnType<typeof startMockNext>>["child"] | undefined;
 
 try {
   chartChecks();
+  await clusterResolutionChecks();
   sessionStoreConfigChecks();
   mockLauncherEnvChecks();
   for (const protocol of ["openai", "anthropic"] as ApiProtocol[]) {
@@ -309,6 +331,67 @@ try {
     assert.equal(followup.results[0].ok, true);
     assert.equal(followup.results[0].cluster.id, "ji-di-ji-qun");
     assert.equal(followup.results[0].promql, "up");
+
+    // 集群选择卡片：查询回退触发 selection_required，选择前不得有任何数据/指标请求。
+    const clickThread = randomUUID();
+    const clickFirst = userMessage("模拟：未选集群趋势");
+    const metricRequestsBeforeSelection = services.state.metricRequests;
+    const rangesBeforeSelection = services.state.ranges.length;
+    const instantBeforeSelection = services.state.instantQueries.length;
+    const clickSelection = await runChat(app.origin, clickThread, [clickFirst]);
+    assert.equal(clickSelection.results[0].status, "selection_required");
+    assert.equal(clickSelection.results[0].clusters.length, 2);
+    assert.equal(services.state.metricRequests, metricRequestsBeforeSelection, "确认集群前不得请求指标列表");
+    assert.equal(services.state.ranges.length, rangesBeforeSelection, "确认集群前不得发起区间查询");
+    assert.equal(services.state.instantQueries.length, instantBeforeSelection, "确认集群前不得发起即时查询");
+
+    // 点击第二张卡片按钮提交精确文案，必须恢复原始查询意图与时间范围并落到第二集群。
+    const clickRun = await runChat(app.origin, clickThread, [
+      clickFirst,
+      { id: randomUUID(), role: "assistant", content: "请选择集群。" },
+      userMessage("选择集群 ID：dian-xin-ji-qun"),
+    ]);
+    assert.equal(clickRun.results[0].ok, true);
+    assert.equal(clickRun.results[0].cluster.id, "dian-xin-ji-qun", "点击第二集群按钮必须使用 dian-xin-ji-qun");
+    assert.equal(clickRun.results[0].promql, "up", "点击后必须恢复原始查询意图");
+    const clickRange = services.state.ranges.at(-1)!;
+    assert(Math.abs(clickRange.end - clickRange.start - 300) < 0.00001, "点击后必须保留原始时间范围");
+
+    // 手输集群名称选择另一个集群，同样恢复原始查询。
+    const typedThread = randomUUID();
+    const typedFirst = userMessage("模拟：未选集群趋势");
+    const typedSelection = await runChat(app.origin, typedThread, [typedFirst]);
+    assert.equal(typedSelection.results[0].status, "selection_required");
+    const typedRun = await runChat(app.origin, typedThread, [
+      typedFirst,
+      { id: randomUUID(), role: "assistant", content: "请选择集群。" },
+      userMessage("基地集群"),
+    ]);
+    assert.equal(typedRun.results[0].ok, true);
+    assert.equal(typedRun.results[0].cluster.id, "ji-di-ji-qun", "手输名称必须解析为对应集群 ID");
+    assert.equal(typedRun.results[0].promql, "up", "手输名称后必须恢复原始查询意图");
+
+    // list_clusters requestSelection=true 的实际工具路径，选择后恢复原始查询。
+    const requestThread = randomUUID();
+    const requestFirst = userMessage("模拟：请求选择集群");
+    const requestMetricsBefore = services.state.metricRequests;
+    const requestSelection = await runChat(app.origin, requestThread, [requestFirst]);
+    assert.equal(requestSelection.results[0].status, "selection_required");
+    assert.equal(requestSelection.results[0].clusters.length, 2);
+    assert.equal(services.state.metricRequests, requestMetricsBefore, "requestSelection 路径不得请求指标");
+    const requestResume = await runChat(app.origin, requestThread, [
+      requestFirst,
+      { id: randomUUID(), role: "assistant", content: "请选择集群。" },
+      userMessage("选择集群 ID：dian-xin-ji-qun"),
+    ]);
+    assert.equal(requestResume.results[0].cluster.id, "dian-xin-ji-qun");
+    assert.equal(requestResume.results[0].promql, "up");
+
+    // 普通列举保持被动：即使多个集群也不触发 selection_required。
+    const passiveList = await runChat(app.origin, randomUUID(), [userMessage("模拟：列出集群")]);
+    assert.equal(passiveList.results[0].ok, true);
+    assert.equal(passiveList.results[0].status, "ok", "普通列举不得触发 selection_required");
+    assert.equal(passiveList.results[0].clusters.length, 2);
 
     const metrics = await runChat(app.origin, randomUUID(), [userMessage("模拟：查找 cpu 指标")]);
     assert(metrics.results[0].metrics.includes("rune_node_cpu_used_cores"), "array metric response must be parsed");
@@ -380,7 +463,7 @@ try {
     assert.equal(singleRange.results[0].visualization.type, "number");
     assert.equal(singleRange.results[0].series[0].points[0].value, 9);
 
-    assert.equal(services.state.ranges.length - beforeRanges, 11);
+    assert.equal(services.state.ranges.length - beforeRanges, 14);
     assert(protocol === "openai" ? services.state.openaiRequests > 0 : services.state.anthropicRequests > 0);
 
     const sessionsResponse = await fetch(`${app.origin}/api/sessions`, { signal: AbortSignal.timeout(15_000) });
@@ -429,7 +512,7 @@ try {
 
     await stopProcess(child);
     child = undefined;
-    console.log(`${protocol}: 27 个端到端场景、会话列表与 connect 回放通过`);
+    console.log(`${protocol}: 34 个端到端场景（含集群选择卡片点击/手输/requestSelection/被动列举）、会话列表与 connect 回放通过`);
   }
   await sqlitePersistenceChecks();
   console.log("SQLite 会话持久化：临时库创建、重启重建、倒序列表、标题截断与 connect 回放通过");

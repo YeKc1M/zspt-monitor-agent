@@ -100,6 +100,13 @@ code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
 .cluster-list { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 7px; }
 .cluster-list li { display: flex; justify-content: space-between; gap: 12px; background: #f8fafc; padding: 8px 10px; border-radius: 7px; }
 .cluster-list code { color: #64748b; overflow-wrap: anywhere; }
+.cluster-options { list-style: none; padding: 0; margin: 10px 0 0; display: grid; gap: 7px; }
+.cluster-options button { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; text-align: left; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 7px; padding: 9px 11px; color: var(--ink); font-size: 12px; cursor: pointer; }
+.cluster-options button:hover:not(:disabled) { background: #eff6ff; border-color: #93c5fd; }
+.cluster-options button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cluster-options button:disabled { cursor: not-allowed; opacity: .55; }
+.cluster-options code { color: #64748b; overflow-wrap: anywhere; }
+.cluster-selection-hint { margin: 10px 0 0; color: var(--muted-ink); font-size: 11px; line-height: 1.6; }
 .metric-list { display: flex; flex-wrap: wrap; gap: 5px; max-height: 150px; overflow-y: auto; }
 .metric-list code { background: #eff6ff; color: #1d4ed8; padding: 3px 6px; border-radius: 4px; font-size: 10px; }
 .sample-list { display: grid; gap: 6px; margin-top: 10px; }

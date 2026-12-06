@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { CopilotChat, CopilotKit } from "@copilotkit/react-core/v2";
 import { ConfigBanner } from "@/components/config-banner";
 import { SessionSidebar } from "@/components/session-sidebar";
+import { ClusterSelectionChatView } from "@/components/cluster-selection";
 import { ToolRenderers } from "./tool-renderers";
 
 export default function Home() {
@@ -70,6 +71,7 @@ export default function Home() {
                   chatDisclaimerText: "图表只使用工具返回的真实样本；缺失值显示为断点。",
                 }}
                 messageView={{ toolCallDisplay: "separate" }}
+                chatView={ClusterSelectionChatView}
               />
             ) : (
               <p className="session-status chat-preparing">正在准备会话…</p>

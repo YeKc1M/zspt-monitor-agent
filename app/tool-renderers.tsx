@@ -4,6 +4,7 @@ import { useDefaultRenderTool, useRenderTool } from "@copilotkit/react-core/v2";
 import { z } from "zod";
 import { RangeChart } from "@/components/range-chart";
 import { InstantChart } from "@/components/instant-chart";
+import { ClusterSelectionCard, selectionRequiredOf } from "@/components/cluster-selection";
 import type { InstantToolResult, RangeToolResult } from "@/lib/monitoring-types";
 
 function parseResult<T>(result: unknown): T | undefined {
@@ -59,33 +60,64 @@ function GenericToolResult({ name, result, status }: { name: string; result: unk
 export function ToolRenderers() {
   useRenderTool(
     {
+      name: "list_clusters",
+      parameters: z.object({
+        requestSelection: z.boolean().optional(),
+      }),
+      render: ({ result, status, toolCallId }) => {
+        if (status !== "complete") {
+          return <div className="tool-card compact-card"><span className="loading-dot" />正在执行 {toolNames.list_clusters}…</div>;
+        }
+        const selection = selectionRequiredOf(parseResult<unknown>(result));
+        if (selection) {
+          return <ClusterSelectionCard toolCallId={toolCallId} message={selection.message} clusters={selection.clusters} />;
+        }
+        return <GenericToolResult name="list_clusters" result={result} status={status} />;
+      },
+    },
+    [],
+  );
+
+  useRenderTool(
+    {
+      name: "find_metrics",
+      parameters: z.object({
+        clusterId: z.string().optional(),
+        search: z.string().optional(),
+      }),
+      render: ({ result, status, toolCallId }) => {
+        if (status !== "complete") {
+          return <div className="tool-card compact-card"><span className="loading-dot" />正在执行 {toolNames.find_metrics}…</div>;
+        }
+        const selection = selectionRequiredOf(parseResult<unknown>(result));
+        if (selection) {
+          return <ClusterSelectionCard toolCallId={toolCallId} message={selection.message} clusters={selection.clusters} />;
+        }
+        return <GenericToolResult name="find_metrics" result={result} status={status} />;
+      },
+    },
+    [],
+  );
+
+  useRenderTool(
+    {
       name: "query_range",
       parameters: z.object({
         clusterId: z.string().optional(),
         promql: z.string().optional(),
         metric: z.string().optional(),
       }),
-      render: ({ result, status }) => {
+      render: ({ result, status, toolCallId }) => {
         if (status !== "complete") {
           return <div className="tool-card compact-card"><span className="loading-dot" />正在查询区间数据并准备图表…</div>;
         }
-        const parsed = parseResult<RangeToolResult | { ok: false; message: string } | {
-          ok: true;
-          status: "selection_required";
-          message: string;
-          clusters: Array<{ id: string; name: string }>;
-        }>(result);
+        const parsed = parseResult<RangeToolResult | { ok: false; message: string }>(result);
         if (!parsed) return <div className="tool-card compact-card error-card" role="alert">图表工具结果无法解析，未生成数据。</div>;
-        if (!parsed.ok) return <div className="tool-card compact-card error-card" role="alert">{parsed.message}</div>;
-        if (parsed.status === "selection_required") {
-          return (
-            <section className="tool-card compact-card" data-testid="cluster-selection">
-              <div className="tool-card-heading"><h2>请先选择集群</h2><span className="status-badge">等待选择</span></div>
-              <p className="notice">{parsed.message}</p>
-              <ul className="cluster-list">{parsed.clusters.map((cluster) => <li key={cluster.id}><strong>{cluster.name}</strong><code>{cluster.id}</code></li>)}</ul>
-            </section>
-          );
+        const selection = selectionRequiredOf(parsed);
+        if (selection) {
+          return <ClusterSelectionCard toolCallId={toolCallId} message={selection.message} clusters={selection.clusters} />;
         }
+        if (!parsed.ok) return <div className="tool-card compact-card error-card" role="alert">{parsed.message}</div>;
         return <RangeChart result={parsed} />;
       },
     },
@@ -102,27 +134,17 @@ export function ToolRenderers() {
         chartIntent: z.enum(["auto", "trend", "comparison", "ranking", "independent_rates", "composition", "single"]).optional(),
         chartType: z.enum(["line", "bar", "pie", "number"]).optional(),
       }),
-      render: ({ result, status }) => {
+      render: ({ result, status, toolCallId }) => {
         if (status !== "complete") {
           return <div className="tool-card compact-card"><span className="loading-dot" />正在执行即时查询…</div>;
         }
-        const parsed = parseResult<InstantToolResult | { ok: false; message: string } | {
-          ok: true;
-          status: "selection_required";
-          message: string;
-          clusters: Array<{ id: string; name: string }>;
-        }>(result);
+        const parsed = parseResult<InstantToolResult | { ok: false; message: string }>(result);
         if (!parsed) return <div className="tool-card compact-card error-card" role="alert">即时工具结果无法解析，未生成图表。</div>;
-        if (!parsed.ok) return <div className="tool-card compact-card error-card" role="alert">{parsed.message}</div>;
-        if (parsed.status === "selection_required") {
-          return (
-            <section className="tool-card compact-card" data-testid="cluster-selection">
-              <div className="tool-card-heading"><h2>请先选择集群</h2><span className="status-badge">等待选择</span></div>
-              <p className="notice">{parsed.message}</p>
-              <ul className="cluster-list">{parsed.clusters.map((cluster) => <li key={cluster.id}><strong>{cluster.name}</strong><code>{cluster.id}</code></li>)}</ul>
-            </section>
-          );
+        const selection = selectionRequiredOf(parsed);
+        if (selection) {
+          return <ClusterSelectionCard toolCallId={toolCallId} message={selection.message} clusters={selection.clusters} />;
         }
+        if (!parsed.ok) return <div className="tool-card compact-card error-card" role="alert">{parsed.message}</div>;
         if (!parsed.visualization || parsed.visualization.exploration) {
           return <GenericToolResult name="query_instant" result={parsed} status="complete" />;
         }
