@@ -1,9 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { defineTool } from "@copilotkit/runtime/v2";
 import { z } from "zod";
 import type { RuntimeConfig } from "./config";
 import { debugError, debugLog } from "./debug-log";
 import { createPlatformClient, MonitoringError, type PlatformClient } from "./prometheus-client";
-import type { ClusterInfo, ToolErrorResult } from "./monitoring-types";
+import type { ChoiceEnvelope, ChoiceOption, ClusterInfo, ToolErrorResult } from "./monitoring-types";
 import { selectInstantVisualization, selectRangeVisualization, type ChartRequest } from "./chart-selection";
 
 const clusterIdSchema = z
@@ -118,6 +119,34 @@ function escapeLabel(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
 }
 
+interface RangeWindowInput {
+  start?: string;
+  end?: string;
+  lookbackSeconds?: number;
+}
+
+interface NormalizedWindow {
+  start: number;
+  end: number;
+  lookbackSeconds: number;
+}
+
+/** 归一化趋势/发现查询共用的窗口：默认最近 1 小时，lookbackSeconds 与显式 start 互斥，最长 7 天。 */
+export function normalizeRangeWindow(input: RangeWindowInput): NormalizedWindow {
+  if (input.start && input.lookbackSeconds !== undefined) {
+    throw new MonitoringError("INVALID_TIME", "lookbackSeconds 与显式 start 不能同时提供");
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const end = parseTime(input.end, now);
+  const lookback = input.lookbackSeconds ?? 3600;
+  const start = input.start ? parseTime(input.start, end - lookback) : end - lookback;
+  if (end <= start) throw new MonitoringError("INVALID_TIME", "end 必须晚于 start");
+  if (end - start > 7 * 86400) {
+    throw new MonitoringError("INVALID_TIME", "单次趋势查询最长支持 7 天");
+  }
+  return { start, end, lookbackSeconds: end - start };
+}
+
 function buildPromql(input: QueryInput): string {
   if (Boolean(input.promql) === Boolean(input.metric)) {
     throw new MonitoringError("INVALID_QUERY", "promql 和 metric 必须且只能提供一个");
@@ -151,20 +180,28 @@ function buildPromql(input: QueryInput): string {
   return selector ? `${metric}{${selector}}` : metric;
 }
 
+export function createChoiceEnvelope(
+  prompt: string,
+  options: ChoiceOption[],
+  extra: { clusters?: ClusterInfo[] } = {},
+): ChoiceEnvelope {
+  return {
+    ok: true,
+    status: "selection_required",
+    choiceId: `choice-${randomUUID()}`,
+    prompt,
+    options,
+    message: prompt,
+    ...(extra.clusters ? { clusters: extra.clusters } : {}),
+  };
+}
+
 export async function resolveCluster(
   client: PlatformClient,
   clusterId?: string,
 ): Promise<
   | { ready: true; cluster: ClusterInfo }
-  | {
-      ready: false;
-      result: {
-        ok: true;
-        status: "selection_required";
-        message: string;
-        clusters: ClusterInfo[];
-      };
-    }
+  | { ready: false; result: ChoiceEnvelope }
 > {
   const clusters = await client.listClusters();
   if (clusters.length === 0) {
@@ -180,12 +217,11 @@ export async function resolveCluster(
   if (clusters.length === 1) return { ready: true, cluster: clusters[0] };
   return {
     ready: false,
-    result: {
-      ok: true,
-      status: "selection_required",
-      message: "有多个可访问集群，请先选择一个集群 ID",
-      clusters,
-    },
+    result: createChoiceEnvelope(
+      "有多个可访问集群，请先选择一个集群",
+      clusters.map((cluster) => ({ id: cluster.id, label: cluster.name })),
+      { clusters },
+    ),
   };
 }
 
@@ -204,12 +240,11 @@ export function createMonitoringTools(config: RuntimeConfig) {
     execute: async (input) => executeLoggedTool("list_clusters", input, async () => {
       const clusters = await client.listClusters();
       if (input.requestSelection === true && clusters.length > 1) {
-        return {
-          ok: true,
-          status: "selection_required",
-          message: "有多个可访问集群，请先选择一个集群 ID",
-          clusters,
-        };
+        return createChoiceEnvelope(
+          "有多个可访问集群，请先选择一个集群",
+          clusters.map((cluster) => ({ id: cluster.id, label: cluster.name })),
+          { clusters },
+        );
       }
       return {
         ok: true,
@@ -292,22 +327,12 @@ export function createMonitoringTools(config: RuntimeConfig) {
         const selected = await resolveCluster(client, input.clusterId);
         if (!selected.ready) return selected.result;
         const promql = buildPromql(input);
-        if (input.start && input.lookbackSeconds !== undefined) {
-          throw new MonitoringError("INVALID_TIME", "lookbackSeconds 与显式 start 不能同时提供");
-        }
-        const now = Math.floor(Date.now() / 1000);
-        const end = parseTime(input.end, now);
-        const lookback = input.lookbackSeconds ?? 3600;
-        const start = input.start ? parseTime(input.start, end - lookback) : end - lookback;
-        if (end <= start) throw new MonitoringError("INVALID_TIME", "end 必须晚于 start");
-        if (end - start > 7 * 86400) {
-          throw new MonitoringError("INVALID_TIME", "单次趋势查询最长支持 7 天");
-        }
-        const step = adaptiveStep(start, end, input.step);
+        const window = normalizeRangeWindow(input);
+        const step = adaptiveStep(window.start, window.end, input.step);
         const result = await client.queryRange(
           selected.cluster.id,
           promql,
-          { start, end, step },
+          { start: window.start, end: window.end, step },
           input.unit ?? "未指定",
           selected.cluster,
         );
@@ -315,5 +340,102 @@ export function createMonitoringTools(config: RuntimeConfig) {
       }),
   });
 
-  return [listClusters, findMetrics, queryInstant, queryRange];
+  const findServiceNamespaces = defineTool({
+    name: "find_service_namespaces",
+    description:
+      "服务请求未指明 namespace 且同名服务可能存在于多个 namespace 时，用已确认指标和精确 service 标签值发现该服务实际出现的 namespace；在最终查询相同的时间窗口末端评估，返回证据、集群和归一化窗口",
+    parameters: z.object({
+      clusterId: clusterIdSchema,
+      metric: z
+        .string()
+        .max(300)
+        .describe("已通过 find_metrics 确认的指标名，不得猜测"),
+      service: z
+        .string()
+        .max(200)
+        .describe("已从即时样本确认的 service 标签精确值"),
+      start: z.string().max(100).optional().describe("与最终趋势查询一致的 Unix 秒或 ISO 8601；与 lookbackSeconds 互斥"),
+      end: z.string().max(100).optional().describe("与最终趋势查询一致的 Unix 秒或 ISO 8601；省略时默认当前时间"),
+      lookbackSeconds: z.number().int().min(1).max(604800).optional().describe("与最终趋势查询一致的最近秒数；省略时默认最近 1 小时"),
+    }),
+    execute: async (input: {
+      clusterId?: string;
+      metric: string;
+      service: string;
+      start?: string;
+      end?: string;
+      lookbackSeconds?: number;
+    }) =>
+      executeLoggedTool("find_service_namespaces", input, async () => {
+        const selected = await resolveCluster(client, input.clusterId);
+        if (!selected.ready) return selected.result;
+        const metric = input.metric.trim();
+        if (!/^[a-zA-Z_:][a-zA-Z0-9_:]*$/.test(metric)) {
+          throw new MonitoringError("INVALID_QUERY", "指标名格式无效，请通过 find_metrics 确认");
+        }
+        const service = input.service.trim();
+        if (!service) {
+          throw new MonitoringError("INVALID_QUERY", "service 必须是已确认的精确标签值");
+        }
+        const window = normalizeRangeWindow(input);
+        const windowSeconds = Math.round(window.end - window.start);
+        const promql = `count by (namespace) (count_over_time(${metric}{service="${escapeLabel(service)}",namespace!=""}[${windowSeconds}s]))`;
+        const result = await client.queryInstant(selected.cluster.id, promql, String(window.end));
+        const namespaces = result.samples
+          .filter((sample) => typeof sample.labels.namespace === "string" && sample.labels.namespace !== "")
+          .map((sample) => ({
+            namespace: sample.labels.namespace,
+            series: sample.point.value ?? 0,
+          }));
+        const evidence = {
+          cluster: selected.cluster,
+          service,
+          metric,
+          promql,
+          window: {
+            start: new Date(window.start * 1000).toISOString(),
+            end: new Date(window.end * 1000).toISOString(),
+            lookbackSeconds: window.lookbackSeconds,
+          },
+          namespaces,
+        };
+        if (result.truncated) {
+          return {
+            ok: true,
+            status: "scope_required",
+            ...evidence,
+            message: "namespace 结果过多且已截断，无法可靠选择，请向用户确认明确的 namespace 后重试",
+          };
+        }
+        if (namespaces.length === 0) {
+          return {
+            ok: true,
+            status: "scope_required",
+            ...evidence,
+            message: "该时间窗口内没有找到此服务的任何 namespace 数据，请向用户确认服务名、时间范围或明确的 namespace",
+          };
+        }
+        if (namespaces.length === 1) {
+          return {
+            ok: true,
+            status: "ok",
+            ...evidence,
+            namespace: namespaces[0].namespace,
+            message: `该服务只出现在 namespace ${namespaces[0].namespace}，已自动采用`,
+          };
+        }
+        return {
+          ...createChoiceEnvelope(
+            `服务 ${service} 出现在多个 namespace，请选择一个`,
+            namespaces.map((item) => ({
+              id: item.namespace,
+              label: `${item.namespace}（${item.series} 个序列）`,
+            })),
+          ),
+          ...evidence,
+        };
+      }),
+  });
+
+  return [listClusters, findMetrics, queryInstant, queryRange, findServiceNamespaces];
 }

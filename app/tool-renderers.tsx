@@ -4,7 +4,7 @@ import { useDefaultRenderTool, useRenderTool } from "@copilotkit/react-core/v2";
 import { z } from "zod";
 import { RangeChart } from "@/components/range-chart";
 import { InstantChart } from "@/components/instant-chart";
-import { ClusterSelectionCard, selectionRequiredOf } from "@/components/cluster-selection";
+import { LegacySelectionCard, choiceEnvelopeOf, legacySelectionOf } from "@/components/choice";
 import type { InstantToolResult, RangeToolResult } from "@/lib/monitoring-types";
 
 function parseResult<T>(result: unknown): T | undefined {
@@ -22,7 +22,19 @@ const toolNames: Record<string, string> = {
   list_clusters: "可访问集群",
   find_metrics: "指标查找",
   query_instant: "即时查询",
+  find_service_namespaces: "服务 namespace 发现",
 };
+
+/**
+ * 服务端工具结果中的选择请求：新版信封不再重复渲染摘要（选择与结果只出现在
+ * request_choice 卡片上，此处返回 null），旧版无 choiceId 的历史结果保留原有集群卡展示。
+ */
+function selectionResultOf(result: unknown) {
+  if (choiceEnvelopeOf(result)) return { envelope: true as const };
+  const legacy = legacySelectionOf(result);
+  if (legacy) return { legacy };
+  return undefined;
+}
 
 function GenericToolResult({ name, result, status }: { name: string; result: unknown; status: string }) {
   if (status !== "complete") {
@@ -57,6 +69,16 @@ function GenericToolResult({ name, result, status }: { name: string; result: unk
   );
 }
 
+function renderSelectionAware(name: string, result: unknown, status: string) {
+  if (status !== "complete") {
+    return <div className="tool-card compact-card"><span className="loading-dot" />正在执行 {toolNames[name] ?? name}…</div>;
+  }
+  const selection = selectionResultOf(result);
+  if (selection?.envelope) return null;
+  if (selection?.legacy) return <LegacySelectionCard message={selection.legacy.message} clusters={selection.legacy.clusters} />;
+  return <GenericToolResult name={name} result={result} status={status} />;
+}
+
 export function ToolRenderers() {
   useRenderTool(
     {
@@ -64,16 +86,7 @@ export function ToolRenderers() {
       parameters: z.object({
         requestSelection: z.boolean().optional(),
       }),
-      render: ({ result, status, toolCallId }) => {
-        if (status !== "complete") {
-          return <div className="tool-card compact-card"><span className="loading-dot" />正在执行 {toolNames.list_clusters}…</div>;
-        }
-        const selection = selectionRequiredOf(parseResult<unknown>(result));
-        if (selection) {
-          return <ClusterSelectionCard toolCallId={toolCallId} message={selection.message} clusters={selection.clusters} />;
-        }
-        return <GenericToolResult name="list_clusters" result={result} status={status} />;
-      },
+      render: ({ result, status }) => renderSelectionAware("list_clusters", result, status),
     },
     [],
   );
@@ -85,16 +98,20 @@ export function ToolRenderers() {
         clusterId: z.string().optional(),
         search: z.string().optional(),
       }),
-      render: ({ result, status, toolCallId }) => {
-        if (status !== "complete") {
-          return <div className="tool-card compact-card"><span className="loading-dot" />正在执行 {toolNames.find_metrics}…</div>;
-        }
-        const selection = selectionRequiredOf(parseResult<unknown>(result));
-        if (selection) {
-          return <ClusterSelectionCard toolCallId={toolCallId} message={selection.message} clusters={selection.clusters} />;
-        }
-        return <GenericToolResult name="find_metrics" result={result} status={status} />;
-      },
+      render: ({ result, status }) => renderSelectionAware("find_metrics", result, status),
+    },
+    [],
+  );
+
+  useRenderTool(
+    {
+      name: "find_service_namespaces",
+      parameters: z.object({
+        clusterId: z.string().optional(),
+        metric: z.string(),
+        service: z.string(),
+      }),
+      render: ({ result, status }) => renderSelectionAware("find_service_namespaces", result, status),
     },
     [],
   );
@@ -107,16 +124,15 @@ export function ToolRenderers() {
         promql: z.string().optional(),
         metric: z.string().optional(),
       }),
-      render: ({ result, status, toolCallId }) => {
+      render: ({ result, status }) => {
         if (status !== "complete") {
           return <div className="tool-card compact-card"><span className="loading-dot" />正在查询区间数据并准备图表…</div>;
         }
         const parsed = parseResult<RangeToolResult | { ok: false; message: string }>(result);
         if (!parsed) return <div className="tool-card compact-card error-card" role="alert">图表工具结果无法解析，未生成数据。</div>;
-        const selection = selectionRequiredOf(parsed);
-        if (selection) {
-          return <ClusterSelectionCard toolCallId={toolCallId} message={selection.message} clusters={selection.clusters} />;
-        }
+        const selection = selectionResultOf(parsed);
+        if (selection?.envelope) return null;
+        if (selection?.legacy) return <LegacySelectionCard message={selection.legacy.message} clusters={selection.legacy.clusters} />;
         if (!parsed.ok) return <div className="tool-card compact-card error-card" role="alert">{parsed.message}</div>;
         return <RangeChart result={parsed} />;
       },
@@ -134,16 +150,15 @@ export function ToolRenderers() {
         chartIntent: z.enum(["auto", "trend", "comparison", "ranking", "independent_rates", "composition", "single"]).optional(),
         chartType: z.enum(["line", "bar", "pie", "number"]).optional(),
       }),
-      render: ({ result, status, toolCallId }) => {
+      render: ({ result, status }) => {
         if (status !== "complete") {
           return <div className="tool-card compact-card"><span className="loading-dot" />正在执行即时查询…</div>;
         }
         const parsed = parseResult<InstantToolResult | { ok: false; message: string }>(result);
         if (!parsed) return <div className="tool-card compact-card error-card" role="alert">即时工具结果无法解析，未生成图表。</div>;
-        const selection = selectionRequiredOf(parsed);
-        if (selection) {
-          return <ClusterSelectionCard toolCallId={toolCallId} message={selection.message} clusters={selection.clusters} />;
-        }
+        const selection = selectionResultOf(parsed);
+        if (selection?.envelope) return null;
+        if (selection?.legacy) return <LegacySelectionCard message={selection.legacy.message} clusters={selection.legacy.clusters} />;
         if (!parsed.ok) return <div className="tool-card compact-card error-card" role="alert">{parsed.message}</div>;
         if (!parsed.visualization || parsed.visualization.exploration) {
           return <GenericToolResult name="query_instant" result={parsed} status="complete" />;

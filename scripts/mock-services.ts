@@ -8,6 +8,74 @@ interface PlannedTool {
   arguments: Record<string, unknown>;
 }
 
+interface RecordedToolCall {
+  name?: string;
+  args?: unknown;
+}
+
+function safeJson(value: unknown): unknown {
+  if (value && typeof value === "object") return value;
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 汇总请求中已经出现过的工具调用（OpenAI tool_calls 与 Anthropic tool_use 两种形态）。 */
+function toolCallsById(messages: Array<Record<string, unknown>>): Map<string, RecordedToolCall> {
+  const calls = new Map<string, RecordedToolCall>();
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    if (Array.isArray(message.tool_calls)) {
+      for (const call of message.tool_calls as Array<Record<string, any>>) {
+        if (call && typeof call.id === "string") {
+          calls.set(call.id, { name: call.function?.name, args: safeJson(call.function?.arguments) });
+        }
+      }
+    }
+    if (Array.isArray(message.content)) {
+      for (const part of message.content as Array<Record<string, any>>) {
+        if (part?.type === "tool_use" && typeof part.id === "string") {
+          calls.set(part.id, { name: part.name, args: part.input });
+        }
+      }
+    }
+  }
+  return calls;
+}
+
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((part) => {
+    if (typeof part === "string") return part;
+    if (part && typeof part === "object" && "text" in part && typeof part.text === "string") return part.text;
+    return "";
+  }).join("");
+}
+
+/** 最后一条消息若是工具结果（OpenAI role=tool 或 Anthropic tool_result 块），返回其工具名与解析后的内容。 */
+function lastToolResult(
+  messages: Array<Record<string, unknown>>,
+): { name?: string; result: unknown } | undefined {
+  const last = messages.at(-1);
+  if (!last) return undefined;
+  const calls = toolCallsById(messages);
+  if (last.role === "tool" && typeof last.tool_call_id === "string") {
+    return { name: calls.get(last.tool_call_id)?.name, result: safeJson(last.content) };
+  }
+  if (Array.isArray(last.content)) {
+    const results = (last.content as Array<Record<string, any>>).filter((part) => part?.type === "tool_result");
+    if (results.length > 0) {
+      const part = results[results.length - 1];
+      return { name: calls.get(part.tool_use_id)?.name, result: safeJson(toolResultText(part.content)) };
+    }
+  }
+  return undefined;
+}
+
 interface MockState {
   openaiRequests: number;
   anthropicRequests: number;
@@ -93,6 +161,108 @@ function resumeSelectionPlan(clusterId: string, history: string[]): PlannedTool 
   return { name: "list_clusters", arguments: {} };
 }
 
+/** 取消息历史中最近一次指定服务端工具的结果（用于把发现阶段的窗口带入最终查询）。 */
+function lastToolResultByName(messages: Array<Record<string, unknown>>, toolName: string): unknown {
+  const calls = toolCallsById(messages);
+  let found: unknown;
+  for (const message of messages) {
+    if (message.role === "tool" && typeof message.tool_call_id === "string") {
+      if (calls.get(message.tool_call_id)?.name === toolName) found = safeJson(message.content);
+    }
+    if (Array.isArray(message.content)) {
+      for (const part of message.content as Array<Record<string, any>>) {
+        if (part?.type === "tool_result" && calls.get(part.tool_use_id)?.name === toolName) {
+          found = safeJson(toolResultText(part.content));
+        }
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * request_choice 返回 selected 后，按本轮原始意图恢复查询：
+ * 集群选择用 optionId 作为 clusterId，namespace 选择保留原始 service/metric，
+ * 时间范围使用发现结果 window 的显式 start/end（原始相对请求只用于发现阶段）。
+ */
+function resumeChoicePlan(
+  optionId: string,
+  history: string[],
+  discoveryWindow?: { start: string; end: string },
+): PlannedTool {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const text = history[index];
+    if (text.includes("未选集群趋势") || text.includes("请求选择集群")) {
+      return { name: "query_range", arguments: { clusterId: optionId, promql: "up", lookbackSeconds: 300, unit: "状态" } };
+    }
+    if (text.includes("同名服务 namespace")) {
+      return {
+        name: "query_range",
+        arguments: {
+          clusterId: "ji-di-ji-qun",
+          metric: "http_requests_total",
+          service: "api",
+          namespace: optionId,
+          ...(discoveryWindow
+            ? { start: discoveryWindow.start, end: discoveryWindow.end }
+            : { lookbackSeconds: 300 }),
+          unit: "请求/秒",
+        },
+      };
+    }
+  }
+  return { name: "list_clusters", arguments: {} };
+}
+
+/**
+ * 工具结果驱动的链式编排：选择信封 → request_choice；request_choice 应答 → 恢复原始查询；
+ * find_service_namespaces 唯一 namespace → 直接沿用其证据发起最终趋势查询。
+ * 返回 undefined 表示本轮用文字收尾（含取消、scope_required 与常规结果）。
+ * 仅在客户端注册了 request_choice（模型可见该工具）时才链式调用，否则退回文字。
+ */
+function planAfterToolResult(
+  name: string | undefined,
+  result: unknown,
+  history: string[],
+  advertisedTools: ReadonlySet<string>,
+  messages: Array<Record<string, unknown>>,
+): PlannedTool | undefined {
+  if (!result || typeof result !== "object") return undefined;
+  const record = result as Record<string, any>;
+  if (name === "request_choice") {
+    if (record.status === "selected" && typeof record.optionId === "string") {
+      const discovery = lastToolResultByName(messages, "find_service_namespaces") as Record<string, any> | undefined;
+      const window = discovery?.window;
+      const discoveryWindow =
+        window && typeof window.start === "string" && typeof window.end === "string"
+          ? { start: window.start, end: window.end }
+          : undefined;
+      return resumeChoicePlan(record.optionId, history, discoveryWindow);
+    }
+    return undefined;
+  }
+  if (record.status === "selection_required" && typeof record.choiceId === "string") {
+    if (!advertisedTools.has("request_choice")) return undefined;
+    return { name: "request_choice", arguments: { choiceId: record.choiceId } };
+  }
+  if (name === "find_service_namespaces" && record.status === "ok" && typeof record.namespace === "string") {
+    return {
+      name: "query_range",
+      arguments: {
+        clusterId: record.cluster?.id,
+        metric: record.metric,
+        service: record.service,
+        namespace: record.namespace,
+        ...(typeof record.window?.start === "string" && typeof record.window?.end === "string"
+          ? { start: record.window.start, end: record.window.end }
+          : { lookbackSeconds: record.window?.lookbackSeconds ?? 300 }),
+        unit: "请求/秒",
+      },
+    };
+  }
+  return undefined;
+}
+
 function instantPlan(promql: string, chartIntent: string, unit: string, extra: Record<string, unknown> = {}): PlannedTool {
   return {
     name: "query_instant",
@@ -113,6 +283,36 @@ function planTool(text: string, history: string[]): PlannedTool {
   }
   if (text.includes("列出集群")) {
     return { name: "list_clusters", arguments: {} };
+  }
+  if (text.includes("同名服务 namespace")) {
+    return {
+      name: "find_service_namespaces",
+      arguments: { clusterId: "ji-di-ji-qun", metric: "http_requests_total", service: "api", lookbackSeconds: 300 },
+    };
+  }
+  if (text.includes("namespace 唯一")) {
+    return {
+      name: "find_service_namespaces",
+      arguments: { clusterId: "ji-di-ji-qun", metric: "http_requests_total", service: "web", lookbackSeconds: 300 },
+    };
+  }
+  if (text.includes("namespace 为空")) {
+    return {
+      name: "find_service_namespaces",
+      arguments: { clusterId: "ji-di-ji-qun", metric: "http_requests_total", service: "ghost", lookbackSeconds: 300 },
+    };
+  }
+  if (text.includes("namespace 截断")) {
+    return {
+      name: "find_service_namespaces",
+      arguments: { clusterId: "ji-di-ji-qun", metric: "http_requests_total", service: "wide", lookbackSeconds: 300 },
+    };
+  }
+  if (text.includes("namespace 无效")) {
+    return {
+      name: "find_service_namespaces",
+      arguments: { clusterId: "ji-di-ji-qun", metric: "bad metric!", service: "api", lookbackSeconds: 300 },
+    };
   }
   if (text.includes("服务平均请求速率")) {
     return instantPlan(REQUEST_RATE_PROMQL, "comparison", "请求/秒", { statistic: "过去 1 小时各服务平均请求速率，由 Prometheus 当前评估时间计算" });
@@ -254,6 +454,64 @@ function writeAnthropicText(response: http.ServerResponse) {
   response.end();
 }
 
+function normalizeAlias(value: string): string {
+  return value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+/**
+ * 非流式分类器替身（choice-resolve 路由）：规范化后互相包含视为命中，
+ * 唯一命中返回候选 id，否则 ABSTAIN；特殊输入触发乱答/越界/故障以验证路由校验。
+ */
+function classifyChoiceAnswer(messages: Array<Record<string, unknown>>): { status: number; content: string } {
+  const last = messages.at(-1);
+  const parsed = safeJson(textContent(last?.content));
+  const record = parsed && typeof parsed === "object" ? (parsed as Record<string, any>) : undefined;
+  const typedText = typeof record?.typedText === "string" ? record.typedText : "";
+  const candidates = Array.isArray(record?.candidates)
+    ? (record.candidates as Array<Record<string, any>>).filter(
+        (item) => typeof item?.id === "string" && typeof item?.label === "string",
+      )
+    : [];
+  if (typedText.includes("模拟故障")) return { status: 500, content: "" };
+  if (typedText.includes("模拟乱答")) return { status: 200, content: "我无法确定，请你自行点击卡片选择。" };
+  if (typedText.includes("模拟越界")) return { status: 200, content: "not-a-candidate" };
+  const needle = normalizeAlias(typedText);
+  if (!needle) return { status: 200, content: "ABSTAIN" };
+  const matches = candidates.filter((item) => {
+    const id = normalizeAlias(item.id);
+    const label = normalizeAlias(item.label);
+    return (id !== "" && (id.includes(needle) || needle.includes(id))) ||
+      (label !== "" && (label.includes(needle) || needle.includes(label)));
+  });
+  return { status: 200, content: matches.length === 1 ? matches[0].id : "ABSTAIN" };
+}
+
+function writeOpenAIJson(response: http.ServerResponse, status: number, content: string) {
+  if (status !== 200) return json(response, status, { error: "mock classifier failure" });
+  json(response, 200, {
+    id: "chatcmpl-mock",
+    object: "chat.completion",
+    created: 1,
+    model: "mock-model",
+    choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+  });
+}
+
+function writeAnthropicJson(response: http.ServerResponse, status: number, content: string) {
+  if (status !== 200) return json(response, status, { type: "error", error: { type: "api_error", message: "mock classifier failure" } });
+  json(response, 200, {
+    id: "msg_mock",
+    type: "message",
+    role: "assistant",
+    model: "mock-model",
+    content: [{ type: "text", text: content }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+}
+
 function instantVector(query: string) {
   const timestamp = 1700000000;
   const rows = (label: string, values: Array<number | string>) => values.map((value, index) => ({
@@ -311,8 +569,18 @@ export async function startMockServices() {
 
   const llm = http.createServer(async (request, response) => {
     try {
-      const input = await body(request) as { model?: string; messages?: Array<Record<string, unknown>> };
+      const input = await body(request) as {
+        model?: string;
+        messages?: Array<Record<string, unknown>>;
+        tools?: Array<Record<string, any>>;
+        stream?: boolean;
+      };
       if (input.model !== "mock-model" || !input.messages) return json(response, 400, { error: "invalid mock model request" });
+      const advertisedTools = new Set<string>();
+      for (const tool of input.tools ?? []) {
+        const name = tool?.function?.name ?? tool?.name;
+        if (typeof name === "string") advertisedTools.add(name);
+      }
       const isOpenAI = request.url === "/v1/chat/completions";
       const isAnthropic = request.url === "/v1/messages";
       if (!isOpenAI && !isAnthropic) return json(response, 404, { error: "not found" });
@@ -320,9 +588,23 @@ export async function startMockServices() {
       if (isAnthropic && request.headers["x-api-key"] !== "mock-llm-key") return json(response, 401, { error: "unauthorized" });
       if (isOpenAI) state.openaiRequests += 1;
       else state.anthropicRequests += 1;
+      // 非流式请求来自 choice-resolve 识别路由，返回确定性的分类文本。
+      if (input.stream !== true) {
+        const classified = classifyChoiceAnswer(input.messages);
+        if (isOpenAI) writeOpenAIJson(response, classified.status, classified.content);
+        else writeAnthropicJson(response, classified.status, classified.content);
+        return;
+      }
       const user = latestUser(input.messages);
       const id = `call_mock_${++callSequence}`;
-      if (user.hasToolResult) {
+      const toolResult = user.hasToolResult ? lastToolResult(input.messages) : undefined;
+      const followup = toolResult
+        ? planAfterToolResult(toolResult.name, toolResult.result, userHistory(input.messages), advertisedTools, input.messages)
+        : undefined;
+      if (followup) {
+        if (isOpenAI) writeOpenAITool(response, followup, id);
+        else writeAnthropicTool(response, followup, id);
+      } else if (user.hasToolResult) {
         if (isOpenAI) writeOpenAIText(response);
         else writeAnthropicText(response);
       } else {
@@ -355,6 +637,20 @@ export async function startMockServices() {
       const query = url.searchParams.get("query") ?? "";
       state.instantQueries.push(query);
       if (query === "scalar(1)") return json(response, 200, { status: "success", data: { resultType: "scalar", result: [1700000000, "42"] } });
+      if (query.startsWith("count by (namespace) (count_over_time(")) {
+        // find_service_namespaces 的发现查询：按 service 标签值返回确定的 namespace 证据。
+        const service = /service="([^"]*)"/.exec(query)?.[1] ?? "";
+        const rows = (entries: Array<[string, number]>) => entries.map(([namespace, series]) => ({
+          metric: { namespace },
+          value: [1700000000, String(series)],
+        }));
+        let result: ReturnType<typeof rows> = [];
+        if (service === "api") result = rows([["prod", 3], ["staging", 2]]);
+        else if (service === "web") result = rows([["prod", 4]]);
+        else if (service === "wide") result = rows(Array.from({ length: 21 }, (_, index) => [`ns-${index + 1}`, index + 1] as [string, number]));
+        // ghost 与未知 service 返回空向量，验证“找不到 namespace 时要求显式范围”。
+        return json(response, 200, { status: "success", data: { resultType: "vector", result } });
+      }
       const vector = instantVector(query);
       if (vector) return json(response, 200, { status: "success", data: { resultType: "vector", result: vector } });
       return json(response, 200, { status: "success", data: { resultType: "vector", result: [{ metric: { namespace: "prod", workload: "api", service: "api" }, value: [1700000000, "1"] }] } });

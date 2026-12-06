@@ -16,8 +16,10 @@ import { freePort, resolveSessionStoreEnv, startMockNext, stopProcess } from "./
 
 interface ChatMessage {
   id: string;
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "tool";
   content: string;
+  toolCalls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }>;
+  toolCallId?: string;
 }
 
 interface AguiEvent {
@@ -26,6 +28,16 @@ interface AguiEvent {
   delta?: string;
   [key: string]: unknown;
 }
+
+const REQUEST_CHOICE_TOOL_SCHEMA = {
+  name: "request_choice",
+  description: "向用户展示单选卡片；choiceId 必须原样来自服务端工具结果",
+  parameters: {
+    type: "object",
+    properties: { choiceId: { type: "string" } },
+    required: ["choiceId"],
+  },
+};
 
 function parseSseEvents(text: string): AguiEvent[] {
   const events: AguiEvent[] = [];
@@ -38,7 +50,13 @@ function parseSseEvents(text: string): AguiEvent[] {
   return events;
 }
 
-async function runChat(origin: string, threadId: string, messages: ChatMessage[]) {
+async function runChat(
+  origin: string,
+  threadId: string,
+  messages: ChatMessage[],
+  options: { expectText?: boolean; tools?: unknown[] } = {},
+) {
+  const { expectText = true, tools = [] } = options;
   const response = await fetch(`${origin}/api/copilotkit/agent/k8s-monitor/run`, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "text/event-stream" },
@@ -47,7 +65,7 @@ async function runChat(origin: string, threadId: string, messages: ChatMessage[]
       runId: randomUUID(),
       state: {},
       messages,
-      tools: [],
+      tools,
       context: [],
       forwardedProps: {},
     }),
@@ -57,13 +75,81 @@ async function runChat(origin: string, threadId: string, messages: ChatMessage[]
   const events = parseSseEvents(await response.text());
   assert(!events.some((event) => event.type === "RUN_ERROR"), "agent run must not emit RUN_ERROR");
   assert(events.some((event) => event.type === "RUN_FINISHED"), "agent run must finish");
-  assert(events.some((event) => event.type === "TEXT_MESSAGE_CONTENT"), "tool result must have a following model answer");
+  if (expectText) {
+    assert(events.some((event) => event.type === "TEXT_MESSAGE_CONTENT"), "tool result must have a following model answer");
+  }
   const results = events.filter((event) => event.type === "TOOL_CALL_RESULT").map((event) => JSON.parse(event.content ?? "{}"));
   return { events, results };
 }
 
 function userMessage(content: string): ChatMessage {
   return { id: randomUUID(), role: "user", content };
+}
+
+function assistantToolCall(id: string, name: string, args: string): ChatMessage {
+  return {
+    id: randomUUID(),
+    role: "assistant",
+    content: "",
+    toolCalls: [{ id, type: "function", function: { name, arguments: args } }],
+  };
+}
+
+function toolResultMessage(toolCallId: string, content: unknown): ChatMessage {
+  return { id: randomUUID(), role: "tool", content: JSON.stringify(content), toolCallId };
+}
+
+/** 从一次运行的事件流还原工具调用（名称 + 拼接后的参数 JSON）与工具结果。 */
+function toolCallsFromEvents(events: AguiEvent[]): Map<string, { name: string; args: string }> {
+  const calls = new Map<string, { name: string; args: string }>();
+  for (const event of events) {
+    if (event.type === "TOOL_CALL_START" && typeof event.toolCallId === "string") {
+      calls.set(event.toolCallId, { name: String(event.toolCallName ?? ""), args: "" });
+    }
+    if (event.type === "TOOL_CALL_ARGS" && typeof event.toolCallId === "string") {
+      const call = calls.get(event.toolCallId);
+      if (call) call.args += event.delta ?? "";
+    }
+  }
+  return calls;
+}
+
+function toolResultsFromEvents(events: AguiEvent[]): Map<string, unknown> {
+  const results = new Map<string, unknown>();
+  for (const event of events) {
+    if (event.type === "TOOL_CALL_RESULT" && typeof event.toolCallId === "string") {
+      results.set(event.toolCallId, JSON.parse(event.content ?? "{}"));
+    }
+  }
+  return results;
+}
+
+/**
+ * 用第一次运行的事件流重建 AG-UI 消息历史（含未应答的 request_choice 调用），
+ * 再追加给定的应答结果，模拟前端 respond 后的续跑输入。
+ */
+function resumeMessages(
+  firstUser: ChatMessage,
+  events: AguiEvent[],
+  answer: unknown,
+): { messages: ChatMessage[]; hitlToolCallId: string; choiceId: string } {
+  const calls = toolCallsFromEvents(events);
+  const results = toolResultsFromEvents(events);
+  const messages: ChatMessage[] = [firstUser];
+  let hitlToolCallId = "";
+  let choiceId = "";
+  for (const [toolCallId, call] of calls) {
+    messages.push(assistantToolCall(toolCallId, call.name, call.args));
+    if (call.name === "request_choice") {
+      hitlToolCallId = toolCallId;
+      choiceId = String((JSON.parse(call.args) as { choiceId?: string }).choiceId ?? "");
+      messages.push(toolResultMessage(toolCallId, answer));
+    } else if (results.has(toolCallId)) {
+      messages.push(toolResultMessage(toolCallId, results.get(toolCallId)));
+    }
+  }
+  assert(hitlToolCallId, "first run must contain a request_choice tool call");
+  return { messages, hitlToolCallId, choiceId };
 }
 
 function chartChecks() {
@@ -114,7 +200,13 @@ async function clusterResolutionChecks() {
   } as PlatformClient;
   const pending = await resolveCluster(multiClient, undefined);
   assert(!pending.ready && pending.result.status === "selection_required", "多集群未指定时必须返回 selection_required");
-  assert.equal(pending.result.clusters.length, 2);
+  assert(pending.result.choiceId.startsWith("choice-"), "信封必须带服务端生成的 choiceId");
+  assert.equal(pending.result.prompt, pending.result.message, "信封 prompt 与旧版 message 必须一致");
+  assert.deepEqual(pending.result.options, [
+    { id: "ji-di-ji-qun", label: "基地集群" },
+    { id: "dian-xin-ji-qun", label: "四川电信集群" },
+  ], "信封 options 必须来自可访问集群");
+  assert.equal(pending.result.clusters?.length, 2, "旧版 clusters 读取必须保留");
   const picked = await resolveCluster(multiClient, "dian-xin-ji-qun");
   assert(picked.ready && picked.cluster.id === "dian-xin-ji-qun", "可访问列表中的 ID 必须直接确认");
   await assert.rejects(() => resolveCluster(multiClient, "not-accessible"), /不在当前账号的可访问列表/, "服务端必须保留可访问 ID 校验");
@@ -319,9 +411,10 @@ try {
 
     const selectionThread = randomUUID();
     const firstMessage = userMessage("模拟：未选集群趋势");
-    const selection = await runChat(app.origin, selectionThread, [firstMessage]);
+    const selection = await runChat(app.origin, selectionThread, [firstMessage], { expectText: false });
     assert.equal(selection.results[0].status, "selection_required");
     assert.equal(selection.results[0].clusters.length, 2);
+    assert(selection.results[0].choiceId.startsWith("choice-"), "多集群未指定时必须返回带 choiceId 的信封");
     const followupMessage = userMessage("模拟：继续已选集群");
     const followup = await runChat(app.origin, selectionThread, [
       firstMessage,
@@ -332,35 +425,35 @@ try {
     assert.equal(followup.results[0].cluster.id, "ji-di-ji-qun");
     assert.equal(followup.results[0].promql, "up");
 
-    // 集群选择卡片：查询回退触发 selection_required，选择前不得有任何数据/指标请求。
+    // 集群选择信封：查询回退触发 selection_required，选择前不得有任何数据/指标请求。
     const clickThread = randomUUID();
     const clickFirst = userMessage("模拟：未选集群趋势");
     const metricRequestsBeforeSelection = services.state.metricRequests;
     const rangesBeforeSelection = services.state.ranges.length;
     const instantBeforeSelection = services.state.instantQueries.length;
-    const clickSelection = await runChat(app.origin, clickThread, [clickFirst]);
+    const clickSelection = await runChat(app.origin, clickThread, [clickFirst], { expectText: false });
     assert.equal(clickSelection.results[0].status, "selection_required");
     assert.equal(clickSelection.results[0].clusters.length, 2);
     assert.equal(services.state.metricRequests, metricRequestsBeforeSelection, "确认集群前不得请求指标列表");
     assert.equal(services.state.ranges.length, rangesBeforeSelection, "确认集群前不得发起区间查询");
     assert.equal(services.state.instantQueries.length, instantBeforeSelection, "确认集群前不得发起即时查询");
 
-    // 点击第二张卡片按钮提交精确文案，必须恢复原始查询意图与时间范围并落到第二集群。
+    // 用户在新消息中直接给出集群 ID（无待处理选择时），必须恢复原始查询意图与时间范围并落到第二集群。
     const clickRun = await runChat(app.origin, clickThread, [
       clickFirst,
       { id: randomUUID(), role: "assistant", content: "请选择集群。" },
       userMessage("选择集群 ID：dian-xin-ji-qun"),
     ]);
     assert.equal(clickRun.results[0].ok, true);
-    assert.equal(clickRun.results[0].cluster.id, "dian-xin-ji-qun", "点击第二集群按钮必须使用 dian-xin-ji-qun");
-    assert.equal(clickRun.results[0].promql, "up", "点击后必须恢复原始查询意图");
+    assert.equal(clickRun.results[0].cluster.id, "dian-xin-ji-qun", "给出第二集群 ID 必须使用 dian-xin-ji-qun");
+    assert.equal(clickRun.results[0].promql, "up", "给出集群后必须恢复原始查询意图");
     const clickRange = services.state.ranges.at(-1)!;
-    assert(Math.abs(clickRange.end - clickRange.start - 300) < 0.00001, "点击后必须保留原始时间范围");
+    assert(Math.abs(clickRange.end - clickRange.start - 300) < 0.00001, "给出集群后必须保留原始时间范围");
 
     // 手输集群名称选择另一个集群，同样恢复原始查询。
     const typedThread = randomUUID();
     const typedFirst = userMessage("模拟：未选集群趋势");
-    const typedSelection = await runChat(app.origin, typedThread, [typedFirst]);
+    const typedSelection = await runChat(app.origin, typedThread, [typedFirst], { expectText: false });
     assert.equal(typedSelection.results[0].status, "selection_required");
     const typedRun = await runChat(app.origin, typedThread, [
       typedFirst,
@@ -375,7 +468,7 @@ try {
     const requestThread = randomUUID();
     const requestFirst = userMessage("模拟：请求选择集群");
     const requestMetricsBefore = services.state.metricRequests;
-    const requestSelection = await runChat(app.origin, requestThread, [requestFirst]);
+    const requestSelection = await runChat(app.origin, requestThread, [requestFirst], { expectText: false });
     assert.equal(requestSelection.results[0].status, "selection_required");
     assert.equal(requestSelection.results[0].clusters.length, 2);
     assert.equal(services.state.metricRequests, requestMetricsBefore, "requestSelection 路径不得请求指标");
@@ -392,6 +485,171 @@ try {
     assert.equal(passiveList.results[0].ok, true);
     assert.equal(passiveList.results[0].status, "ok", "普通列举不得触发 selection_required");
     assert.equal(passiveList.results[0].clusters.length, 2);
+
+    // HITL 集群选择：信封后链式调用 request_choice（只传 choiceId），respond selected 后续跑原查询。
+    const hitlThread = randomUUID();
+    const hitlFirst = userMessage("模拟：未选集群趋势");
+    const hitlRangesBefore = services.state.ranges.length;
+    const hitlRun1 = await runChat(app.origin, hitlThread, [hitlFirst], { expectText: false, tools: [REQUEST_CHOICE_TOOL_SCHEMA] });
+    const hitlEnvelope = hitlRun1.results[0];
+    assert.equal(hitlEnvelope.status, "selection_required");
+    assert.deepEqual(hitlEnvelope.options.map((option: { id: string }) => option.id), ["ji-di-ji-qun", "dian-xin-ji-qun"]);
+    assert.equal(services.state.ranges.length, hitlRangesBefore, "选择完成前不得发起区间查询");
+    const hitlCalls = toolCallsFromEvents(hitlRun1.events);
+    const hitlCall = [...hitlCalls.entries()].find(([, call]) => call.name === "request_choice");
+    assert(hitlCall, "信封后必须链式调用 request_choice");
+    assert.deepEqual(JSON.parse(hitlCall[1].args), { choiceId: hitlEnvelope.choiceId }, "request_choice 参数必须原样等于信封 choiceId");
+    assert(!toolResultsFromEvents(hitlRun1.events).has(hitlCall[0]), "request_choice 必须挂起等待前端应答");
+    const hitlResume = resumeMessages(hitlFirst, hitlRun1.events, { status: "selected", optionId: "dian-xin-ji-qun" });
+    assert.equal(hitlResume.choiceId, hitlEnvelope.choiceId);
+    const hitlRun2 = await runChat(app.origin, hitlThread, hitlResume.messages, { tools: [REQUEST_CHOICE_TOOL_SCHEMA] });
+    assert.equal(hitlRun2.results[0].ok, true);
+    assert.equal(hitlRun2.results[0].cluster.id, "dian-xin-ji-qun", "selected 的 optionId 必须作为集群继续查询");
+    assert.equal(hitlRun2.results[0].promql, "up", "selected 后必须恢复原始查询意图");
+    const hitlRange = services.state.ranges.at(-1)!;
+    assert(Math.abs(hitlRange.end - hitlRange.start - 300) < 0.00001, "selected 后必须沿用原始时间范围");
+
+    // HITL 取消：respond cancelled 后不得再发起任何数据查询。
+    const cancelThread = randomUUID();
+    const cancelFirst = userMessage("模拟：未选集群趋势");
+    const cancelRun1 = await runChat(app.origin, cancelThread, [cancelFirst], { expectText: false, tools: [REQUEST_CHOICE_TOOL_SCHEMA] });
+    assert.equal(cancelRun1.results[0].status, "selection_required");
+    const cancelRangesBefore = services.state.ranges.length;
+    const cancelInstantBefore = services.state.instantQueries.length;
+    const cancelResume = resumeMessages(cancelFirst, cancelRun1.events, { status: "cancelled" });
+    const cancelRun2 = await runChat(app.origin, cancelThread, cancelResume.messages, { tools: [REQUEST_CHOICE_TOOL_SCHEMA] });
+    assert.equal(cancelRun2.results.length, 0, "取消后不得再调用任何服务端工具");
+    assert.equal(services.state.ranges.length, cancelRangesBefore, "取消后不得发起区间查询");
+    assert.equal(services.state.instantQueries.length, cancelInstantBefore, "取消后不得发起即时查询");
+
+    // 挂起中的 request_choice 线程：connect 回放必须包含信封结果与未应答的 request_choice 调用（SDK 据此恢复待处理选择）。
+    const pendingThread = randomUUID();
+    const pendingFirst = userMessage("模拟：未选集群趋势");
+    const pendingRun = await runChat(app.origin, pendingThread, [pendingFirst], { expectText: false, tools: [REQUEST_CHOICE_TOOL_SCHEMA] });
+    const pendingHitl = [...toolCallsFromEvents(pendingRun.events).entries()].find(([, call]) => call.name === "request_choice");
+    assert(pendingHitl, "挂起线程必须包含 request_choice 调用");
+    const pendingConnect = await fetch(`${app.origin}/api/copilotkit/agent/k8s-monitor/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "text/event-stream" },
+      body: JSON.stringify({
+        threadId: pendingThread,
+        runId: randomUUID(),
+        state: {},
+        messages: [],
+        tools: [],
+        context: [],
+        forwardedProps: {},
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(pendingConnect.status, 200, "pending HITL connect must return HTTP 200");
+    const pendingConnectEvents = parseSseEvents(await pendingConnect.text());
+    assert(!pendingConnectEvents.some((event) => event.type === "RUN_ERROR"), "pending HITL replay must not emit RUN_ERROR");
+    const replayedHitl = [...toolCallsFromEvents(pendingConnectEvents).entries()].find(([, call]) => call.name === "request_choice");
+    assert(replayedHitl, "connect 回放必须包含未应答的 request_choice 调用");
+    assert.deepEqual(JSON.parse(replayedHitl[1].args), { choiceId: pendingRun.results[0].choiceId }, "回放的 request_choice 参数必须保持原 choiceId");
+    assert(!toolResultsFromEvents(pendingConnectEvents).has(replayedHitl[0]), "回放的 request_choice 必须保持未应答状态");
+
+    // 同名服务 namespace：发现查询返回证据与信封，选择后最终查询带精确 service+namespace 与相同窗口。
+    const nsThread = randomUUID();
+    const nsFirst = userMessage("模拟：同名服务 namespace");
+    const nsRangesBefore = services.state.ranges.length;
+    const nsRun1 = await runChat(app.origin, nsThread, [nsFirst], { expectText: false, tools: [REQUEST_CHOICE_TOOL_SCHEMA] });
+    const nsEnvelope = nsRun1.results[0];
+    assert.equal(nsEnvelope.status, "selection_required");
+    assert.deepEqual(nsEnvelope.options.map((option: { id: string }) => option.id), ["prod", "staging"]);
+    assert.equal(nsEnvelope.cluster.id, "ji-di-ji-qun");
+    assert.equal(nsEnvelope.window.lookbackSeconds, 300, "信封必须携带归一化窗口");
+    assert.equal(nsEnvelope.namespaces.length, 2, "信封必须携带 namespace 证据");
+    const nsDiscovery = services.state.instantQueries.at(-1)!;
+    assert(
+      nsDiscovery.startsWith('count by (namespace) (count_over_time(http_requests_total{service="api",namespace!=""}['),
+      "发现查询必须使用分组 count_over_time PromQL",
+    );
+    assert.equal(services.state.ranges.length, nsRangesBefore, "namespace 选择前不得发起最终区间查询");
+    const nsCalls = toolCallsFromEvents(nsRun1.events);
+    const nsHitl = [...nsCalls.values()].find((call) => call.name === "request_choice");
+    assert(nsHitl, "namespace 信封后必须链式调用 request_choice");
+    assert.deepEqual(JSON.parse(nsHitl.args), { choiceId: nsEnvelope.choiceId });
+    const nsResume = resumeMessages(nsFirst, nsRun1.events, { status: "selected", optionId: "staging" });
+    const nsRun2 = await runChat(app.origin, nsThread, nsResume.messages, { tools: [REQUEST_CHOICE_TOOL_SCHEMA] });
+    assert.equal(nsRun2.results[0].ok, true);
+    assert.equal(nsRun2.results[0].cluster.id, "ji-di-ji-qun");
+    assert.equal(
+      services.state.ranges.at(-1)!.promql,
+      'http_requests_total{namespace="staging",service="api"}',
+      "最终查询必须带精确 service+namespace 过滤",
+    );
+    const nsRange = services.state.ranges.at(-1)!;
+    assert.equal(nsRange.start, Date.parse(nsEnvelope.window.start) / 1000, "最终查询必须使用发现窗口的显式 start");
+    assert.equal(nsRange.end, Date.parse(nsEnvelope.window.end) / 1000, "最终查询必须使用发现窗口的显式 end");
+
+    // 唯一 namespace：自动沿用并直接出图，不经过 request_choice。
+    const autoRun = await runChat(app.origin, randomUUID(), [userMessage("模拟：namespace 唯一")], { tools: [REQUEST_CHOICE_TOOL_SCHEMA] });
+    assert.equal(autoRun.results[0].status, "ok");
+    assert.equal(autoRun.results[0].namespace, "prod");
+    assert.equal(autoRun.results[1].ok, true, "唯一 namespace 必须自动沿用并出图");
+    assert.equal(services.state.ranges.at(-1)!.promql, 'http_requests_total{namespace="prod",service="web"}');
+    assert.equal(services.state.ranges.at(-1)!.start, Date.parse(autoRun.results[0].window.start) / 1000, "自动沿用也必须使用发现窗口的显式 start/end");
+    assert.equal(services.state.ranges.at(-1)!.end, Date.parse(autoRun.results[0].window.end) / 1000);
+    assert(
+      ![...toolCallsFromEvents(autoRun.events).values()].some((call) => call.name === "request_choice"),
+      "唯一 namespace 不得请求选择",
+    );
+
+    // 空/截断/无效：要求显式范围或报错，绝不猜测，也不发起最终查询。
+    const nsEmptyRangesBefore = services.state.ranges.length;
+    const emptyNs = await runChat(app.origin, randomUUID(), [userMessage("模拟：namespace 为空")]);
+    assert.equal(emptyNs.results[0].status, "scope_required");
+    assert.match(emptyNs.results[0].message, /没有找到/);
+    const wideNs = await runChat(app.origin, randomUUID(), [userMessage("模拟：namespace 截断")]);
+    assert.equal(wideNs.results[0].status, "scope_required");
+    assert.equal(wideNs.results[0].namespaces.length, 20, "namespace 证据必须按客户端上限截断");
+    assert.match(wideNs.results[0].message, /截断/);
+    const badNs = await runChat(app.origin, randomUUID(), [userMessage("模拟：namespace 无效")]);
+    assert.equal(badNs.results[0].ok, false);
+    assert.equal(badNs.results[0].code, "INVALID_QUERY");
+    assert.equal(services.state.ranges.length, nsEmptyRangesBefore, "空/截断/无效场景不得发起最终区间查询");
+
+    // choice-resolve 识别路由：别名/部分名称命中，未知、歧义、乱答、越界弃权，故障返回通用错误。
+    const clusterChoicePayload = {
+      prompt: "有多个可访问集群，请先选择一个集群",
+      options: [
+        { id: "ji-di-ji-qun", label: "基地集群" },
+        { id: "dian-xin-ji-qun", label: "四川电信集群" },
+      ],
+    };
+    const classifyChoice = async (payload: unknown) => {
+      const response = await fetch(`${app.origin}/api/choice-resolve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15_000),
+      });
+      return { status: response.status, body: (await response.json().catch(() => undefined)) as { status?: string; optionId?: string } | undefined };
+    };
+    const aliasPinyin = await classifyChoice({ ...clusterChoicePayload, text: "jidijiqun" });
+    assert.equal(aliasPinyin.body?.status, "matched", "拼音别名必须命中基地集群");
+    assert.equal(aliasPinyin.body?.optionId, "ji-di-ji-qun");
+    const aliasPart = await classifyChoice({ ...clusterChoicePayload, text: "基地" });
+    assert.equal(aliasPart.body?.status, "matched", "部分名称必须命中基地集群");
+    assert.equal(aliasPart.body?.optionId, "ji-di-ji-qun");
+    const aliasSecond = await classifyChoice({ ...clusterChoicePayload, text: "电信" });
+    assert.equal(aliasSecond.body?.optionId, "dian-xin-ji-qun", "别名必须能命中第二个候选");
+    const unknownChoice = await classifyChoice({ ...clusterChoicePayload, text: "不存在的集群名称" });
+    assert.equal(unknownChoice.body?.status, "abstain", "未知输入必须弃权");
+    const ambiguousChoice = await classifyChoice({ ...clusterChoicePayload, text: "集群" });
+    assert.equal(ambiguousChoice.body?.status, "abstain", "同时匹配多个候选必须弃权");
+    const garbageChoice = await classifyChoice({ ...clusterChoicePayload, text: "模拟乱答" });
+    assert.equal(garbageChoice.body?.status, "abstain", "模型乱答（非候选 id）必须被校验拦截并弃权");
+    const outOfSetChoice = await classifyChoice({ ...clusterChoicePayload, text: "模拟越界" });
+    assert.equal(outOfSetChoice.body?.status, "abstain", "模型输出集合外 id 必须被校验拦截并弃权");
+    const failedChoice = await classifyChoice({ ...clusterChoicePayload, text: "模拟故障" });
+    assert.equal(failedChoice.status, 502, "模型故障必须返回通用失败状态");
+    assert.equal(failedChoice.body?.status, "error");
+    assert(!JSON.stringify(failedChoice.body).includes("mock"), "失败响应不得泄露上游细节");
+    const invalidChoice = await classifyChoice({ text: "", options: [] });
+    assert.equal(invalidChoice.status, 400, "非法负载必须返回 400");
 
     const metrics = await runChat(app.origin, randomUUID(), [userMessage("模拟：查找 cpu 指标")]);
     assert(metrics.results[0].metrics.includes("rune_node_cpu_used_cores"), "array metric response must be parsed");
@@ -463,7 +721,7 @@ try {
     assert.equal(singleRange.results[0].visualization.type, "number");
     assert.equal(singleRange.results[0].series[0].points[0].value, 9);
 
-    assert.equal(services.state.ranges.length - beforeRanges, 14);
+    assert.equal(services.state.ranges.length - beforeRanges, 17);
     assert(protocol === "openai" ? services.state.openaiRequests > 0 : services.state.anthropicRequests > 0);
 
     const sessionsResponse = await fetch(`${app.origin}/api/sessions`, { signal: AbortSignal.timeout(15_000) });
@@ -512,7 +770,7 @@ try {
 
     await stopProcess(child);
     child = undefined;
-    console.log(`${protocol}: 34 个端到端场景（含集群选择卡片点击/手输/requestSelection/被动列举）、会话列表与 connect 回放通过`);
+    console.log(`${protocol}: 40+ 端到端场景（含 HITL request_choice 集群/namespace 选择、取消、挂起回放与既有回归）、会话列表与 connect 回放通过`);
   }
   await sqlitePersistenceChecks();
   console.log("SQLite 会话持久化：临时库创建、重启重建、倒序列表、标题截断与 connect 回放通过");

@@ -17,6 +17,7 @@
     "@copilotkit/react-core": "1.91.0",
     "@copilotkit/runtime": "1.91.0",
     "@copilotkit/sqlite-runner": "1.91.0",
+    "ai": "6.0.343",
     "better-sqlite3": "^12.11.1",
     "next": "16.5.0",
     "react": "19.3.1",
