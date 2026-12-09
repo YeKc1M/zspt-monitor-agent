@@ -5,6 +5,7 @@ import { CopilotChat, CopilotKit } from "@copilotkit/react-core/v2";
 import { ConfigBanner } from "@/components/config-banner";
 import { SessionSidebar } from "@/components/session-sidebar";
 import { ChoiceChatView, RequestChoiceTool } from "@/components/choice";
+import { ChartPanel, ChartPanelProvider } from "@/components/chart-panel";
 import { ToolRenderers } from "./tool-renderers";
 
 export default function Home() {
@@ -23,6 +24,7 @@ export default function Home() {
     <CopilotKit runtimeUrl="/api/copilotkit" agent="k8s-monitor">
       <ToolRenderers />
       <RequestChoiceTool />
+      <ChartPanelProvider>
       <main className="app-shell">
         <header className="app-header">
           <div>
@@ -52,34 +54,39 @@ export default function Home() {
             <p className="privacy-note">凭据仅用于服务端对应上游。会话只保存在本地服务端：内存模式重启后清空，SQLite 模式重启后仍可恢复；不写入浏览器存储。</p>
           </aside>
 
-          {threadId && (
-            <SessionSidebar
-              currentThreadId={threadId}
-              onSelect={setThreadId}
-              onNew={startNewSession}
-            />
-          )}
+          <ChartPanel />
 
-          <section className="chat-panel" aria-label="监控助手对话">
-            {threadId ? (
-              <CopilotChat
-                agentId="k8s-monitor"
-                threadId={threadId}
-                labels={{
-                  modalHeaderTitle: "监控查询",
-                  chatInputPlaceholder: "输入集群、指标或 PromQL 查询…",
-                  welcomeMessageText: "你好，我可以查询 Kubernetes 与服务监控。",
-                  chatDisclaimerText: "图表只使用工具返回的真实样本；缺失值显示为断点。",
-                }}
-                messageView={{ toolCallDisplay: "separate" }}
-                chatView={ChoiceChatView}
+          <div className="chat-column">
+            {threadId && (
+              <SessionSidebar
+                currentThreadId={threadId}
+                onSelect={setThreadId}
+                onNew={startNewSession}
               />
-            ) : (
-              <p className="session-status chat-preparing">正在准备会话…</p>
             )}
-          </section>
+
+            <section className="chat-panel" aria-label="监控助手对话">
+              {threadId ? (
+                <CopilotChat
+                  agentId="k8s-monitor"
+                  threadId={threadId}
+                  labels={{
+                    modalHeaderTitle: "监控查询",
+                    chatInputPlaceholder: "输入集群、指标或 PromQL 查询…",
+                    welcomeMessageText: "你好，我可以查询 Kubernetes 与服务监控。",
+                    chatDisclaimerText: "图表只使用工具返回的真实样本；缺失值显示为断点。",
+                  }}
+                  messageView={{ toolCallDisplay: "separate" }}
+                  chatView={ChoiceChatView}
+                />
+              ) : (
+                <p className="session-status chat-preparing">正在准备会话…</p>
+              )}
+            </section>
+          </div>
         </div>
       </main>
+      </ChartPanelProvider>
     </CopilotKit>
   );
 }

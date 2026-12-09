@@ -45,6 +45,7 @@ export function SessionSidebar({ currentThreadId, onSelect, onNew }: SessionSide
   const [payload, setPayload] = useState<SessionsPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState(false);
   const inFlight = useRef(false);
 
   const refresh = useCallback(async () => {
@@ -73,7 +74,7 @@ export function SessionSidebar({ currentThreadId, onSelect, onNew }: SessionSide
   }, [refresh]);
 
   return (
-    <aside className="session-sidebar" aria-label="历史会话" data-testid="session-sidebar">
+    <aside className={collapsed ? "session-sidebar collapsed" : "session-sidebar"} aria-label="历史会话" data-testid="session-sidebar">
       <div className="session-sidebar-header">
         <div>
           <span className="eyebrow">历史会话</span>
@@ -84,6 +85,14 @@ export function SessionSidebar({ currentThreadId, onSelect, onNew }: SessionSide
           )}
         </div>
         <div className="session-sidebar-actions">
+          <button
+            type="button"
+            onClick={() => setCollapsed((current) => !current)}
+            aria-expanded={!collapsed}
+            data-testid="session-toggle"
+          >
+            {collapsed ? "展开" : "收起"}
+          </button>
           <button type="button" onClick={() => void refresh()} data-testid="session-refresh">
             刷新
           </button>
@@ -93,34 +102,36 @@ export function SessionSidebar({ currentThreadId, onSelect, onNew }: SessionSide
         </div>
       </div>
 
-      {loading && <p className="session-status">正在加载会话…</p>}
-      {!loading && error && (
+      {!collapsed && loading && <p className="session-status">正在加载会话…</p>}
+      {!collapsed && !loading && error && (
         <p className="session-status error" role="alert" data-testid="session-error">
           {error}
         </p>
       )}
-      {!loading && !error && payload && payload.sessions.length === 0 && (
+      {!collapsed && !loading && !error && payload && payload.sessions.length === 0 && (
         <p className="session-status" data-testid="session-empty">
           暂无历史会话，发送第一条消息后出现在这里。
         </p>
       )}
 
-      <ul className="session-list">
-        {payload?.sessions.map((session) => (
-          <li key={session.id}>
-            <button
-              type="button"
-              className={session.id === currentThreadId ? "session-item active" : "session-item"}
-              aria-current={session.id === currentThreadId ? "true" : undefined}
-              onClick={() => onSelect(session.id)}
-              data-testid="session-item"
-            >
-              <span className="session-title">{session.title}</span>
-              <span className="session-time">{formatTime(session.updatedAt)}</span>
-            </button>
-          </li>
-        ))}
-      </ul>
+      {!collapsed && (
+        <ul className="session-list">
+          {payload?.sessions.map((session) => (
+            <li key={session.id}>
+              <button
+                type="button"
+                className={session.id === currentThreadId ? "session-item active" : "session-item"}
+                aria-current={session.id === currentThreadId ? "true" : undefined}
+                onClick={() => onSelect(session.id)}
+                data-testid="session-item"
+              >
+                <span className="session-title">{session.title}</span>
+                <span className="session-time">{formatTime(session.updatedAt)}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </aside>
   );
 }

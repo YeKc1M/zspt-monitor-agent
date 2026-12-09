@@ -2,21 +2,8 @@
 
 import { useDefaultRenderTool, useRenderTool } from "@copilotkit/react-core/v2";
 import { z } from "zod";
-import { RangeChart } from "@/components/range-chart";
-import { InstantChart } from "@/components/instant-chart";
-import { LegacySelectionCard, choiceEnvelopeOf, legacySelectionOf } from "@/components/choice";
-import type { InstantToolResult, RangeToolResult } from "@/lib/monitoring-types";
-
-function parseResult<T>(result: unknown): T | undefined {
-  if (result == null) return undefined;
-  if (typeof result === "object") return result as T;
-  if (typeof result !== "string" || result.length === 0) return undefined;
-  try {
-    return JSON.parse(result) as T;
-  } catch {
-    return undefined;
-  }
-}
+import { LegacySelectionCard } from "@/components/choice";
+import { classifyToolResult, parseToolJson } from "@/lib/tool-results";
 
 const toolNames: Record<string, string> = {
   list_clusters: "可访问集群",
@@ -25,31 +12,24 @@ const toolNames: Record<string, string> = {
   find_service_namespaces: "服务 namespace 发现",
 };
 
-/**
- * 服务端工具结果中的选择请求：新版信封不再重复渲染摘要（选择与结果只出现在
- * request_choice 卡片上，此处返回 null），旧版无 choiceId 的历史结果保留原有集群卡展示。
- */
-function selectionResultOf(result: unknown) {
-  if (choiceEnvelopeOf(result)) return { envelope: true as const };
-  const legacy = legacySelectionOf(result);
-  if (legacy) return { legacy };
-  return undefined;
-}
-
 function GenericToolResult({ name, result, status }: { name: string; result: unknown; status: string }) {
   if (status !== "complete") {
     return <div className="tool-card compact-card"><span className="loading-dot" />正在执行 {toolNames[name] ?? name}…</div>;
   }
-  const parsed = parseResult<{
-    ok?: boolean;
-    message?: string;
-    clusters?: Array<{ id: string; name: string }>;
-    metrics?: string[];
-    samples?: Array<{ labels: Record<string, string>; point: { timestamp: number; value: number | null } }>;
-    promql?: string;
-    unit?: string;
-  }>(result);
-  if (!parsed) return <div className="tool-card compact-card error-card" role="alert">工具结果无法解析。</div>;
+  const parsed = parseToolJson(result) as
+    | {
+        ok?: boolean;
+        message?: string;
+        clusters?: Array<{ id: string; name: string }>;
+        metrics?: string[];
+        samples?: Array<{ labels: Record<string, string>; point: { timestamp: number; value: number | null } }>;
+        promql?: string;
+        unit?: string;
+      }
+    | undefined;
+  if (!parsed || typeof parsed !== "object") {
+    return <div className="tool-card compact-card error-card" role="alert">工具结果无法解析。</div>;
+  }
 
   return (
     <section className={`tool-card compact-card ${parsed.ok === false ? "error-card" : ""}`}>
@@ -69,14 +49,28 @@ function GenericToolResult({ name, result, status }: { name: string; result: unk
   );
 }
 
+function pendingCard(text: string) {
+  return <div className="tool-card compact-card"><span className="loading-dot" />{text}</div>;
+}
+
+function errorCard(message: string) {
+  return <div className="tool-card compact-card error-card" role="alert">{message}</div>;
+}
+
 function renderSelectionAware(name: string, result: unknown, status: string) {
-  if (status !== "complete") {
-    return <div className="tool-card compact-card"><span className="loading-dot" />正在执行 {toolNames[name] ?? name}…</div>;
+  const classification = classifyToolResult(name, result, status);
+  switch (classification.kind) {
+    case "pending":
+      return pendingCard(`正在执行 ${toolNames[name] ?? name}…`);
+    case "selection-envelope":
+      // 新版信封不再重复渲染摘要（选择与结果只出现在 request_choice 卡片上）。
+      return null;
+    case "legacy-selection":
+      // 旧版无 choiceId 的历史结果保留原有集群卡展示。
+      return <LegacySelectionCard message={classification.message} clusters={classification.clusters} />;
+    default:
+      return <GenericToolResult name={name} result={result} status={status} />;
   }
-  const selection = selectionResultOf(result);
-  if (selection?.envelope) return null;
-  if (selection?.legacy) return <LegacySelectionCard message={selection.legacy.message} clusters={selection.legacy.clusters} />;
-  return <GenericToolResult name={name} result={result} status={status} />;
 }
 
 export function ToolRenderers() {
@@ -125,16 +119,24 @@ export function ToolRenderers() {
         metric: z.string().optional(),
       }),
       render: ({ result, status }) => {
-        if (status !== "complete") {
-          return <div className="tool-card compact-card"><span className="loading-dot" />正在查询区间数据并准备图表…</div>;
+        const classification = classifyToolResult("query_range", result, status);
+        switch (classification.kind) {
+          case "pending":
+            return pendingCard("正在查询区间数据并准备图表…");
+          case "unparseable":
+            return errorCard("图表工具结果无法解析，未生成数据。");
+          case "selection-envelope":
+            return null;
+          case "legacy-selection":
+            return <LegacySelectionCard message={classification.message} clusters={classification.clusters} />;
+          case "error":
+            return errorCard(classification.message);
+          case "chart":
+            // 图表卡片统一由主面板展示，聊天内不重复渲染。
+            return null;
+          default:
+            return <GenericToolResult name="query_range" result={result} status="complete" />;
         }
-        const parsed = parseResult<RangeToolResult | { ok: false; message: string }>(result);
-        if (!parsed) return <div className="tool-card compact-card error-card" role="alert">图表工具结果无法解析，未生成数据。</div>;
-        const selection = selectionResultOf(parsed);
-        if (selection?.envelope) return null;
-        if (selection?.legacy) return <LegacySelectionCard message={selection.legacy.message} clusters={selection.legacy.clusters} />;
-        if (!parsed.ok) return <div className="tool-card compact-card error-card" role="alert">{parsed.message}</div>;
-        return <RangeChart result={parsed} />;
       },
     },
     [],
@@ -151,19 +153,25 @@ export function ToolRenderers() {
         chartType: z.enum(["line", "bar", "pie", "number"]).optional(),
       }),
       render: ({ result, status }) => {
-        if (status !== "complete") {
-          return <div className="tool-card compact-card"><span className="loading-dot" />正在执行即时查询…</div>;
+        const classification = classifyToolResult("query_instant", result, status);
+        switch (classification.kind) {
+          case "pending":
+            return pendingCard("正在执行即时查询…");
+          case "unparseable":
+            return errorCard("即时工具结果无法解析，未生成图表。");
+          case "selection-envelope":
+            return null;
+          case "legacy-selection":
+            return <LegacySelectionCard message={classification.message} clusters={classification.clusters} />;
+          case "error":
+            return errorCard(classification.message);
+          case "chart":
+            // 图表卡片统一由主面板展示，聊天内不重复渲染。
+            return null;
+          default:
+            // 探索性查询等非图表即时结果保留原有数据卡。
+            return <GenericToolResult name="query_instant" result={result} status="complete" />;
         }
-        const parsed = parseResult<InstantToolResult | { ok: false; message: string }>(result);
-        if (!parsed) return <div className="tool-card compact-card error-card" role="alert">即时工具结果无法解析，未生成图表。</div>;
-        const selection = selectionResultOf(parsed);
-        if (selection?.envelope) return null;
-        if (selection?.legacy) return <LegacySelectionCard message={selection.legacy.message} clusters={selection.legacy.clusters} />;
-        if (!parsed.ok) return <div className="tool-card compact-card error-card" role="alert">{parsed.message}</div>;
-        if (!parsed.visualization || parsed.visualization.exploration) {
-          return <GenericToolResult name="query_instant" result={parsed} status="complete" />;
-        }
-        return <InstantChart result={parsed} />;
       },
     },
     [],

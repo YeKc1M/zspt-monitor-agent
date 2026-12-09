@@ -18,6 +18,22 @@ import {
 } from "@copilotkit/react-core/v2";
 import { z } from "zod";
 import type { ChoiceEnvelope, ChoiceOption, ClusterInfo } from "@/lib/monitoring-types";
+import { ThreadChartsPortal } from "@/components/chart-panel";
+import {
+  choiceAnswerOf,
+  choiceEnvelopeOf,
+  parseToolJson,
+  type ChatMessageLike,
+  type ChoiceAnswer,
+} from "@/lib/tool-results";
+
+export {
+  choiceAnswerOf,
+  choiceEnvelopeOf,
+  legacySelectionOf,
+  type ChatMessageLike,
+  type ChoiceAnswer,
+} from "@/lib/tool-results";
 
 export const REQUEST_CHOICE_TOOL = "request_choice";
 export const CHOICE_CANCEL_TEXT = "取消";
@@ -31,89 +47,7 @@ const CHOICE_SOURCE_TOOL_NAMES = new Set([
   "find_service_namespaces",
 ]);
 
-interface ChatToolCallLike {
-  id: string;
-  function?: { name?: string; arguments?: string };
-}
-
-interface ChatMessageLike {
-  role: string;
-  content?: unknown;
-  toolCalls?: ChatToolCallLike[];
-  toolCallId?: string;
-}
-
-export type ChoiceAnswer = { status: "selected"; optionId: string } | { status: "cancelled" };
-
-function parseJson(value: unknown): unknown {
-  if (value && typeof value === "object") return value;
-  if (typeof value !== "string" || value.length === 0) return undefined;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return undefined;
-  }
-}
-
-/** 解析新版通用选择信封；缺少 choiceId/options 的旧版结果返回 undefined。 */
-export function choiceEnvelopeOf(value: unknown): ChoiceEnvelope | undefined {
-  const record = parseJson(value);
-  if (!record || typeof record !== "object") return undefined;
-  const candidate = record as Record<string, unknown>;
-  if (
-    candidate.ok !== true ||
-    candidate.status !== "selection_required" ||
-    typeof candidate.choiceId !== "string" ||
-    candidate.choiceId === "" ||
-    !Array.isArray(candidate.options)
-  ) {
-    return undefined;
-  }
-  const options = candidate.options.filter(
-    (item): item is ChoiceOption =>
-      Boolean(item) && typeof item === "object" &&
-      typeof (item as ChoiceOption).id === "string" && (item as ChoiceOption).id !== "" &&
-      typeof (item as ChoiceOption).label === "string",
-  );
-  if (options.length === 0) return undefined;
-  return {
-    ok: true,
-    status: "selection_required",
-    choiceId: candidate.choiceId,
-    prompt: typeof candidate.prompt === "string" ? candidate.prompt : "请选择一个选项",
-    options,
-    message: typeof candidate.message === "string" ? candidate.message : "",
-    ...(Array.isArray(candidate.clusters) ? { clusters: candidate.clusters as ClusterInfo[] } : {}),
-  };
-}
-
-/** 旧版（无 choiceId）selection_required 结果，只为历史会话保留被动展示。 */
-export function legacySelectionOf(value: unknown): { message?: string; clusters: ClusterInfo[] } | undefined {
-  const record = parseJson(value);
-  if (!record || typeof record !== "object") return undefined;
-  const candidate = record as Record<string, unknown>;
-  if (candidate.ok !== true || candidate.status !== "selection_required" || typeof candidate.choiceId === "string") {
-    return undefined;
-  }
-  if (!Array.isArray(candidate.clusters)) return undefined;
-  const clusters = candidate.clusters.filter(
-    (item): item is ClusterInfo =>
-      Boolean(item) && typeof item === "object" &&
-      typeof (item as ClusterInfo).id === "string" && typeof (item as ClusterInfo).name === "string",
-  );
-  return { message: typeof candidate.message === "string" ? candidate.message : undefined, clusters };
-}
-
-export function choiceAnswerOf(value: unknown): ChoiceAnswer | undefined {
-  const record = parseJson(value);
-  if (!record || typeof record !== "object") return undefined;
-  const candidate = record as Record<string, unknown>;
-  if (candidate.status === "cancelled") return { status: "cancelled" };
-  if (candidate.status === "selected" && typeof candidate.optionId === "string" && candidate.optionId !== "") {
-    return { status: "selected", optionId: candidate.optionId };
-  }
-  return undefined;
-}
+const parseJson = parseToolJson;
 
 interface ActiveChoice {
   hitlToolCallId: string;
@@ -376,6 +310,10 @@ export function ChoiceChatView(props: CopilotChatViewProps) {
   return (
     <ChoiceContext.Provider value={contextValue}>
       <CopilotChatView {...props} onSubmitMessage={guardedSubmit} input={ChoiceAwareChatInput} />
+      <ThreadChartsPortal
+        messages={(props.messages ?? []) as ReadonlyArray<ChatMessageLike>}
+        isConnecting={props.isConnecting}
+      />
     </ChoiceContext.Provider>
   );
 }
